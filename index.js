@@ -548,6 +548,10 @@ function formatMoney(x, currencyCode = "usd") {
   return formattingModule.formatMoney(x, currencyCode, { CURRENCIES });
 }
 
+function formatMoneyCents(x, currencyCode = "usd") {
+  return formattingModule.formatMoneyCents(x, currencyCode, { CURRENCIES });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Command Parsing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1165,6 +1169,22 @@ bot.command("goal", async (ctx) => {
   userState.set(userId, { ...cur, lastSource: "goal" });
 });
 
+/**
+ * The last line of a comparison: the higher final value wins, and equal final values are a tie.
+ * Values that round to the same cent count as equal, and a gap under 1 is shown with cents,
+ * so the bot never says "wins by $0".
+ */
+function compareVerdict(leftName, leftValue, rightName, rightValue, curr, verb) {
+  const diff = Math.abs(leftValue - rightValue);
+  if (Math.round(diff * 100) === 0) {
+    return `🤝 <b>Tie</b> ${escHtml(`both end at ${formatMoney(leftValue, curr)}`)}`;
+  }
+  const winner = leftValue > rightValue ? leftName : rightName;
+  // In whole units a gap under 1 would read "ahead by $0", so it gets cents.
+  const gap = Math.round(diff * 100) < 100 ? formatMoneyCents(diff, curr) : formatMoney(diff, curr);
+  return `🏆 <b>${escHtml(winner)}</b> ${escHtml(`${verb} by ${gap}`)}`;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DCA Coach (private chats): target, monthly contribution, deadline
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1360,9 +1380,6 @@ function sendCompare(ctx, userId, etf1, etf2) {
   const roi1 = sim1.contributed > 0 ? ((sim1.gains / sim1.contributed) * 100).toFixed(1) : "0";
   const roi2 = sim2.contributed > 0 ? ((sim2.gains / sim2.contributed) * 100).toFixed(1) : "0";
 
-  const winner = sim1.finalValue > sim2.finalValue ? preset1.name : preset2.name;
-  const diff = Math.abs(sim1.finalValue - sim2.finalValue);
-
   const msg =
     `⚖️ <b>${escHtml(`Compare: ${preset1.name} vs ${preset2.name}`)}</b>\n` +
     escHtml(`${formatMoney(amount, curr)}/${cadence} for ${years} years`) + `\n\n` +
@@ -1372,7 +1389,7 @@ function sendCompare(ctx, userId, etf1, etf2) {
     `<b>${escHtml(preset2.name)}</b> ${escHtml(`(${preset2.annualReturnPct}% return)`)}\n` +
     escHtml(`Final: ${formatMoney(sim2.finalValue, curr)} | ROI: ${roi2}%`) + `\n` +
     escHtml(`Drawdown: ${sim2.maxDrawdownPct.toFixed(1)}%`) + `\n\n` +
-    `🏆 <b>${escHtml(winner)}</b> ${escHtml(`wins by ${formatMoney(diff, curr)}`)}`;
+    compareVerdict(preset1.name, sim1.finalValue, preset2.name, sim2.finalValue, curr, "wins");
 
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback(`▶️ ${preset1.name}`, `etf:${etf1}`), Markup.button.callback(`▶️ ${preset2.name}`, `etf:${etf2}`)],
@@ -1393,9 +1410,6 @@ async function sendScenarioCompare(ctx, userId, leftParams, rightParams) {
   const leftRoi = left.contributed > 0 ? ((left.gains / left.contributed) * 100).toFixed(1) : "0.0";
   const rightRoi = right.contributed > 0 ? ((right.gains / right.contributed) * 100).toFixed(1) : "0.0";
 
-  const winner = left.finalValue >= right.finalValue ? "Scenario A" : "Scenario B";
-  const diff = Math.abs(left.finalValue - right.finalValue);
-
   const leftLabel = `A (${left.params.annualReturnPct}%)`;
   const rightLabel = `B (${right.params.annualReturnPct}%)`;
   const chart = quickCompareChartUrl(left.series, right.series, leftLabel, rightLabel);
@@ -1410,7 +1424,7 @@ async function sendScenarioCompare(ctx, userId, leftParams, rightParams) {
     `<b>Scenario B</b>\n` +
     escHtml(`Final: ${formatMoney(right.finalValue, curr)} | ROI: ${rightRoi}%`) + `\n` +
     escHtml(`Drawdown: ${right.maxDrawdownPct.toFixed(1)}%`) + `\n\n` +
-    `🏆 <b>${escHtml(winner)}</b> ${escHtml(`ahead by ${formatMoney(diff, curr)}`)}`;
+    compareVerdict("Scenario A", left.finalValue, "Scenario B", right.finalValue, curr, "ahead");
 
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback("▶️ Run Scenario A", simCallbackData(left.params.weeklyAmount, left.params.years, left.params.annualReturnPct))],
@@ -2170,6 +2184,7 @@ module.exports = {
   computeGoal,
   sendGoal,
   sendCompare,
+  sendScenarioCompare,
   simCallbackData,
   adjustMixAmount,
   SIM_CALLBACK_PATTERN,
