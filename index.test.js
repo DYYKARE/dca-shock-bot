@@ -1414,7 +1414,8 @@ test("coach: answers are validated and rejected rather than silently clamped", (
   const parse = coachParse;
   assert.deepStrictEqual(parse("target", "50000"), { ok: true, value: 50000 });
   assert.deepStrictEqual(parse("target", "50,000"), { ok: true, value: 50000 });
-  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1501 });
+  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1500.6 });
+  assert.deepStrictEqual(parse("target", "12.499"), { ok: true, value: 12.5 });
   assert.deepStrictEqual(parse("monthly", "0"), { ok: true, value: 0 });
   assert.deepStrictEqual(parse("monthly", "99.999"), { ok: true, value: 100 });
   assert.deepStrictEqual(parse("deadline", "10"), { ok: true, value: 120 });
@@ -1494,6 +1495,46 @@ test("coach: cents appear for fractional contributions and small gaps only", () 
 
   const eur = coachText(buildCoachMessage(planCoach({ target: 13, monthly: 1.01, months: 12 }), "eur", coachMsgDeps));
   assert(eur.includes("€12.57") && !eur.includes("$"), eur);
+});
+
+test("coach: a target with cents keeps them, in /coach 12.49 0.97 1 and in the guided flow", () => {
+  // The one-line command: each argument goes through parseCoachField.
+  const parsed = [coachParse("target", "12.49"), coachParse("monthly", "0.97"), coachParse("deadline", "1")];
+  const input = { target: parsed[0].value, monthly: parsed[1].value, months: parsed[2].value };
+  assert.deepStrictEqual(input, { target: 12.49, monthly: 0.97, months: 12 });
+
+  const plan = planCoach(input);
+  assert(plan.baseline.finalValue > 12 && plan.baseline.finalValue < 12.49, "about $12.08, below the target");
+  assert.strictEqual(plan.baseline.reached, false, "rounding the goal to $12 used to mark this reached");
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("Goal: $12.49"), msg);
+  assert(msg.includes("short") && !msg.includes("above goal"), msg);
+  assert(!/\$\d+(?!\.\d{2})\b/.test(msg.replace(/\$[\d,]+\.\d{2}/g, "")), `every amount has cents: ${msg}`);
+  const { morePerMonth, longer } = plan.options;
+  assert(coachSim(morePerMonth.monthly, 12, COACH.baselineReturnPct).finalValue >= 12.49);
+  assert(longer.status !== "ok" || coachSim(0.97, longer.months, COACH.baselineReturnPct).finalValue >= 12.49);
+
+  // The guided flow: the same answers, one at a time.
+  const userId = 910010;
+  userState.delete(userId);
+  try {
+    userState.set(userId, { currency: "usd" });
+    beginCoachSession(userId);
+    const afterTarget = advanceCoachSession(userId, "12.49");
+    assert.strictEqual(afterTarget.coach.target, 12.49);
+    const echoed = coachText(buildCoachPrompt("monthly", afterTarget.coach, "usd", null, coachPromptDeps));
+    assert(echoed.includes("Target: $12.49"), echoed);
+    advanceCoachSession(userId, "0.97");
+    const done = advanceCoachSession(userId, "1");
+    assert.strictEqual(done.kind, "result");
+    assert.deepStrictEqual(done.input, input);
+  } finally {
+    userState.delete(userId);
+  }
+
+  // Whole targets stay whole.
+  const whole = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 300, months: 120 }), "usd", coachMsgDeps));
+  assert(whole.includes("Goal: $60,000 ") && !whole.includes("$60,000.00"), whole);
 });
 
 test("coach: currency symbols and codes are rejected, never relabelled", () => {
