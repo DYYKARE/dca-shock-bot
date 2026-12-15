@@ -1,175 +1,157 @@
 # DCA Shock Bot
 
-A Telegram bot that simulates Dollar Cost Averaging (DCA) investment strategies with market shock modeling.
-It is designed to be easy to self-host, easy to learn from, and easy to showcase as a practical Node.js project.
-
-## Why I Built This
-
-I built DCA Shock Bot as a practical way to combine financial modeling with a Telegram-first user experience. I wanted a tool that makes it easy to explore long-term DCA behavior, then stress-test it with realistic crash and recovery scenarios instead of relying on smooth, idealized growth curves.
-
-## What You’ll Learn
-
-- How to build a Node.js Telegram bot with command-driven workflows and clean chat UX patterns.
-- How a DCA simulation engine can model weekly contributions, compounding, market shocks, and time-to-recovery.
-- How to turn simulation output into readable visual charts and interactive inline controls for fast scenario iteration.
-- How to package and deploy a bot with production-friendly basics (environment variables, Docker image flow, and runtime health checks).
-
-## Engineering Highlights
-
-- Flexible command parsing for both preset and custom simulation flows.
-- A deterministic simulation core that tracks contributions, growth, drawdown, and post-crash recovery.
-- Chart generation via QuickChart for immediate visual feedback inside Telegram.
-- Inline keyboard controls for scenario toggles, parameter tweaks, and easy sharing.
-
-## Demo Flow
-
-Use this quick flow to evaluate the project in under a minute:
-
-```text
-/start
-/dca 100 10 8 shock -30 at 3
-/compare voo qqq
-```
-
 ![Node.js](https://img.shields.io/badge/Node.js-24_LTS-green)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 ![Telegram Bot](https://img.shields.io/badge/Telegram-Bot-blue)
 
-## Why This Project Is Worth Showcasing
+DCA Shock Bot is a Telegram bot that simulates dollar-cost averaging (DCA) with market-crash scenarios, so you can see how regular contributions might hold up when markets fall.
+Try it to stress-test a plan in under a minute, compare ETF presets side by side, or ask `/coach` whether a monthly contribution will reach a savings target.
 
-This project demonstrates how to build a useful Telegram bot end-to-end:
-- Parsing user commands and validating input safely
-- Running financial simulations with weekly compounding
-- Handling market shock and recovery logic
-- Rendering charts users can understand quickly
-- Creating a clean interactive UX with Telegram inline buttons
+> All returns, crashes and presets in this bot are **illustrative assumptions, not predictions**.
 
-If someone wants to learn by building and running a real bot on their own machine (without paying for a platform), this repo is a strong starting point.
+**[Try it on Telegram](#try-it-on-telegram)** · **[Self-host it](#self-host-it)** · [DCA Coach](#dca-coach) · [Commands](#commands) · [Contributing](#contributing)
 
-## What You’ll Learn
+## Try it on Telegram
 
-- How a Telegram bot works with long polling
-- How to structure a Node.js bot project
-- How to model DCA growth, fees, drawdowns, and recovery periods
-- How to compare multiple investment scenarios
-- How to run a bot locally, in Docker, or on a small VPS
+Open [t.me/DcaShockBot](https://t.me/DcaShockBot), send `/start`, then `/help` for the command list and quick buttons.
+
+<!--
+  Demo GIF placeholder. Record the demo below in a real chat with the bot, save it
+  as docs/demo-coach.gif, then replace this comment with:
+
+  ![DCA Coach demo: /coach 100000 500 10 in CHF](docs/demo-coach.gif)
+-->
+
+### Quick demo: DCA Coach in CHF
+
+1. Send `/currency` and tap **CHF**. Coach amounts use your selected currency as a display label; nothing is converted.
+2. Send `/coach 100000 500 10`: a target of 100,000, saving 500 a month, for 10 years.
+
+The reply, as plain text (Telegram shows the headings in bold):
+
+```text
+🧭 DCA Coach
+
+Goal: CHF 100,000 in 10 years
+Saving: CHF 500/month (CHF 60,000 contributed)
+
+Three illustrative scenarios
+⚠️ Baseline (7%/yr)
+   CHF 86,009 · CHF 13,991 short (86% of goal)
+⚠️ Lower return (4%/yr)
+   CHF 73,588 · CHF 26,412 short (73% of goal)
+⚠️ Baseline + crash (7%/yr, -30% crash at year 3)
+   CHF 76,368 · CHF 23,632 short (76% of goal)
+
+Rates and crash timing are illustrative assumptions, not predictions.
+
+Ways to close the gap (baseline 7%/yr)
+1️⃣ Contribute more: CHF 582/month (+CHF 82) reaches CHF 100,115 by the same deadline.
+2️⃣ Take longer: keep CHF 500/month for 11 years 2 months (+1 year 2 months) to reach CHF 100,378.
+
+Nominal values: no inflation, fees or taxes. Currency is a display setting, not a conversion.
+```
+
+More quick tries (the classic simulator and comparison):
+
+```text
+/dca 100 10 8 shock -30 at 3
+/compare voo qqq
+```
+
+## DCA Coach
+
+`/coach <target> <monthly> <years>` answers one question: if I put this much in every month, will I reach my target by my deadline? Send `/coach` on its own and it asks for the three values one at a time, with a Cancel button on each prompt.
+
+### The three scenarios
+
+Coach runs your plan through three fixed scenarios and shows the projected balance for each, with how far above or short of your goal it lands.
+
+| Scenario | Annual return | Crash |
+|----------|---------------|-------|
+| Baseline | 7% | none |
+| Lower return | 4% | none |
+| Baseline + crash | 7% | -30% at year 3 |
+
+These rates and the crash timing are illustrative assumptions, not predictions. If your deadline is shorter than 3 years, the crash would fall after it, so that scenario is reported as not run instead of being moved earlier.
+
+### When the baseline falls short
+
+If the baseline misses your target, Coach adds **Ways to close the gap**, both worked out at the 7% baseline:
+
+- **Contribute more**: the smallest whole-number monthly amount that reaches the target by the same deadline (CHF 582 a month in the demo).
+- **Take longer**: how long the same monthly amount needs to reach the target (11 years 2 months in the demo).
+
+If a way cannot work, Coach says "not reachable": a zero contribution never grows, and the bot supports at most 1,000,000 a month and 50 years. If neither works, it suggests a smaller target. When the baseline reaches your goal, these options are left out; the lower-return and crash lines still show whether the plan holds up in weaker conditions.
+
+### Good to know
+
+- **Private chats only.** In a group, Coach replies that it works in private chat only.
+- **No AI and no model API key.** Coach is plain arithmetic on the bot's own simulator. It calls no AI model or other external service, and the only secret a self-hosted bot needs is `BOT_TOKEN`.
+- **Plain numbers only.** Target: 1 to 1,000,000,000,000. Monthly amount: 0 to 1,000,000. Years: 1 to 50 (decimals such as `7.5` work). Out-of-range values are rejected, not changed. Currency symbols or codes (`$`, `CHF`, `eur`) are rejected too; use `/currency` first.
+- **Simple model.** Fixed monthly contributions from a zero balance, in nominal values: no inflation, fees or taxes.
+- **No saved plans.** Coach does not keep a plan after it replies. A half-finished guided plan lives in memory only, expires after 5 minutes without an answer, and is lost if the bot restarts.
+
+## Self-host it
+
+The bot uses Telegram long polling, so you do not need a webhook, a public domain or a paid platform. It runs on Node.js 24 LTS and has one dependency, `telegraf`.
+
+1. **Get a token.** Create a bot with [@BotFather](https://t.me/BotFather) using `/newbot`.
+2. **Install.** If you use nvm, run `nvm install` and `nvm use` after cloning.
+
+   ```bash
+   git clone https://github.com/WalterMustang/dca-shock-bot.git
+   cd dca-shock-bot
+   npm ci
+   ```
+
+3. **Run it** with `BOT_TOKEN` set in the environment of that process.
+
+   **Option A: your own machine**
+
+   Linux/macOS:
+   ```bash
+   export BOT_TOKEN="your-telegram-bot-token"
+   npm start
+   ```
+
+   Windows (PowerShell):
+   ```powershell
+   $env:BOT_TOKEN="your-telegram-bot-token"
+   npm start
+   ```
+
+   **Option B: Docker**
+
+   ```bash
+   docker build -t dca-shock-bot .
+   # Run after setting BOT_TOKEN in your shell
+   docker run --rm --env BOT_TOKEN --name dca-shock-bot dca-shock-bot
+   ```
+
+   **Option C: 24/7 on a VPS** with a process manager such as PM2 (with `BOT_TOKEN` set in its environment):
+
+   ```bash
+   npm install -g pm2
+   pm2 start index.js --name dca-shock-bot
+   pm2 save
+   pm2 startup
+   ```
+
+4. **Check it.** Open a direct chat with your bot and send `/ping` (expect `pong`), then `/start` and `/help`. Try the [quick demo](#quick-demo-dca-coach-in-chf).
+
+Keep the token in your local environment and run one polling process per token. Do not commit a `.env` file, and do not put the token on a command line or in a log. If a token is exposed, revoke it in BotFather and start again with a new one.
 
 ## Features
 
-### Core Simulation
-- **Weekly or monthly DCA contributions** with compound growth
-- **Customizable annual returns** (-100% to +200%)
-- **Optional management fees** (0-5% annually)
-- **Market shock simulation** at specific years
-- **Recovery tracking** after shock events
+- **Weekly or monthly DCA contributions** with compound growth, an optional annual management fee (0-5%), and annual returns from -100% to +200%.
+- **Market shocks** at a chosen year, with maximum drawdown and recovery time (weeks) tracked after the event.
+- **Results per run:** total contributed, final value, gains with ROI percentage, drawdown and recovery.
+- **DCA Coach:** [target planning](#dca-coach) with three scenarios and ways to close a shortfall.
+- **Comparisons and mixes:** ETF presets side by side, custom scenarios side by side, and blended ETF allocations.
+- **Interactive UI:** QuickChart charts, inline buttons for quick tweaks, Base/Bull/Pain presets, and share buttons that export a command.
 
-### Output Metrics
-- Total contributed amount
-- Final portfolio value
-- Total gains with **ROI percentage**
-- Maximum drawdown percentage
-- Recovery time (weeks) after shock events
-
-### Interactive UI
-- Real-time chart visualization (via QuickChart)
-- Inline buttons for quick parameter adjustments
-- Preset scenarios (Base, Bull, Pain)
-- Share functionality to export commands
-
-## Quickstart
-
-### Run the tests
-
-Install Node.js 24 LTS and npm. If you use nvm, run `nvm install` and `nvm use`
-after cloning.
-
-```bash
-git clone https://github.com/WalterMustang/dca-shock-bot.git
-cd dca-shock-bot
-npm ci
-npm test
-```
-
-The test suite runs locally with a dummy token. See [Contributing](CONTRIBUTING.md)
-for a file map, starter changes, and the PR checklist.
-
-### Try the bot in Telegram
-
-Create a test bot with [@BotFather](https://t.me/BotFather) using `/newbot`.
-Set its token in the terminal where you will start the bot.
-
-Linux/macOS:
-```bash
-export BOT_TOKEN="your-telegram-bot-token"
-npm start
-```
-
-Windows (PowerShell):
-```powershell
-$env:BOT_TOKEN="your-telegram-bot-token"
-npm start
-```
-
-Open a direct chat with your test bot. Send `/ping` and look for `pong`, then
-try the [demo commands](#demo-flow). Keep the token in your local environment
-and run one polling process per token. Do not commit a `.env` file, and do not
-put the token on a command line or in a log. If a token is exposed, revoke it
-in BotFather and start again with a new one.
-
-## Self-Hosting (No Paid Platform Required)
-
-This bot uses **Telegram long polling**, so you can run it without setting up a webhook, public domain, or paid platform.
-
-### Option A: Run on your own machine
-Use the Quickstart above and keep the process running.
-
-### Option B: Run with Docker
-
-```bash
-# Build
-docker build -t dca-shock-bot .
-
-# Run after setting BOT_TOKEN in your shell
-docker run --rm --env BOT_TOKEN --name dca-shock-bot dca-shock-bot
-```
-
-### Option C: Run 24/7 on a VPS
-Use a small VPS and a process manager (example with PM2):
-
-```bash
-npm install -g pm2
-pm2 start index.js --name dca-shock-bot
-pm2 save
-pm2 startup
-```
-
-Then open Telegram and send:
-- `/start`
-- `/help`
-
-**Checkpoint:** You should now see the welcome/help responses from your bot.
-
-### 5) Troubleshooting
-
-- **“401 Unauthorized”**
-  - Your `BOT_TOKEN` is invalid or incomplete.
-  - Re-copy the token from BotFather and set it again.
-  - **You should now see** the bot start successfully after restarting with `npm start`.
-
-- **Bot not responding**
-  - The bot process may not be running.
-  - Confirm `npm start` is still active and there are no runtime errors in the terminal.
-  - **You should now see** replies after sending `/start` again.
-
-- **Privacy mode / permissions**
-  - In groups, Telegram bots with privacy mode enabled only receive certain messages.
-  - Use commands like `/help@YourBotUsername` in groups, or disable privacy mode via BotFather if appropriate.
-  - Ensure the bot has permission to read/send messages in the chat.
-  - **You should now see** command responses once privacy mode and permissions are configured correctly.
-
-## Usage
-
-### Commands
+## Commands
 
 | Command | Description |
 |---------|-------------|
@@ -178,7 +160,7 @@ Then open Telegram and send:
 | `/dca <weekly> <years> <return> [options]` | Run custom simulation |
 | `/monthly` | Toggle weekly/monthly contribution mode |
 | `/goal <target> <years> <return>` | Reverse-calc required weekly/monthly contribution |
-| `/coach [<target> <monthly> <years>]` | Private chat: will a monthly contribution reach a target? Three illustrative scenarios plus options if short |
+| `/coach [<target> <monthly> <years>]` | Private chats only: will a monthly contribution reach a target? Three illustrative scenarios plus options if short |
 | `/mix <pct> <etf> <pct> <etf> ...` | Simulate blended ETF allocation |
 | `/currency` | Choose display currency (USD, EUR, CHF) |
 | `/etf` | Show all ETF presets with historical returns |
@@ -189,7 +171,7 @@ Then open Telegram and send:
 | `/compare <w1> <y1> <r1> vs <w2> <y2> <r2>` | Compare two custom scenarios |
 | `/ping` | Health check |
 
-### ETF Presets
+### ETF presets
 
 | Command | ETF | Avg Return | Fee | Typical Crash |
 |---------|-----|------------|-----|---------------|
@@ -200,21 +182,19 @@ Then open Telegram and send:
 | `/bnd` | US Bonds | 4% | 0.03% | -10% |
 | `/btc` | Bitcoin | 20% | 0% | -50% |
 
-*Preset returns are editable simulation assumptions.*
+*Preset returns are editable simulation assumptions, not predictions.*
 
-### Command Syntax
+### `/dca` syntax and examples
 
 ```text
 /dca <weekly_amount> <years> <annual_return> [fee <fee_pct>] [shock <shock_pct> at <year>]
 ```
 
-### Examples
-
 A fractional shock year maps to the corresponding period in the selected
 contribution frequency. In weekly mode, `1.5` years is `1.5 × 52 = 78` weeks,
-so the following command applies the shock at week 78:
+so the shock at year 1.5 below is applied at week 78:
 
-```bash
+```text
 # Basic: $100/week for 10 years at 8% return
 /dca 100 10 8
 
@@ -237,33 +217,25 @@ so the following command applies the shock at week 78:
 /compare 100 10 8 vs 100 10 12
 ```
 
-## Troubleshooting
-
-- **401 Unauthorized**: Your `BOT_TOKEN` is invalid or has extra spaces/quotes.
-- **Bot does not reply**: Check the process is still running and no startup errors were logged.
-- **No response in group chats**: Review BotFather privacy mode and bot permissions. Buttons on a result work for the person who opened that result.
-
 ## Configuration
-
-### Environment Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `BOT_TOKEN` | To run the bot | Telegram Bot API token. Environment only. |
 | `NODE_ENV` | No | The test runner sets it to `test` automatically |
 
-### Parameter Limits
+Amounts are in your selected `/currency`.
 
 | Parameter | Min | Max | Default |
 |-----------|-----|-----|---------|
-| Weekly Amount | $0 | $1,000,000 | $100 |
+| Weekly amount | 0 | 1,000,000 | 100 |
 | Years | 0 | 50 | 10 |
-| Annual Return | -100% | 200% | 7% |
-| Annual Fee | 0% | 5% | 0% |
+| Annual return | -100% | 200% | 7% |
+| Annual fee | 0% | 5% | 0% |
 | Shock | -95% | 0% | -30% |
 | Inflation | 0% | 20% | 3% |
 
-## How It Works
+## How it works
 
 1. Convert annual return to weekly rate: `(1 + annual)^(1/52) - 1`
 2. For each week:
@@ -274,15 +246,24 @@ so the following command applies the shock at week 78:
    - Track peak, drawdown, and recovery
 3. Return final metrics and render chart URL via QuickChart
 
+DCA Coach reuses this simulator in monthly mode for its scenarios and shortfall options.
+
+## Troubleshooting
+
+- **401 Unauthorized:** `BOT_TOKEN` is invalid, incomplete, or has extra spaces or quotes. Re-copy it from BotFather, set it again and restart with `npm start`.
+- **Bot does not reply:** check the process is still running and no startup errors were logged, then send `/start` again.
+- **No response in group chats:** Telegram privacy mode limits which messages a bot receives. Use `/help@YourBotUsername`, or review privacy mode and permissions in BotFather. Buttons on a result work for the person who opened that result.
+- **"DCA Coach works in private chat only":** open a direct chat with the bot and send `/coach` there.
+
 ## Development
 
-### Run tests
+Run the tests after `npm ci`:
 
 ```bash
 npm test
 ```
 
-### Project Structure
+They run offline with a dummy token, so no Telegram or QuickChart access is needed.
 
 ```text
 dca-shock-bot/
@@ -296,19 +277,28 @@ dca-shock-bot/
 └── CONTRIBUTING.md   # Contributor setup and first PR
 ```
 
-## Tech Stack
+**Tech stack:** Node.js 24 LTS, [Telegraf](https://telegraf.js.org/) v4.16, [QuickChart.io](https://quickchart.io) for charts. Runs on your machine, in Docker, or on a VPS.
 
-- **Runtime**: Node.js 24 LTS
-- **Framework**: [Telegraf](https://telegraf.js.org/) v4.16
-- **Charts**: [QuickChart.io](https://quickchart.io)
-- **Deployment**: Local machine / Docker / VPS
+**Known limitations**
 
-## Known Limitations (Current)
-
-- Saved scenarios live in the bot process and reset when it restarts.
+- Saved scenarios and guided Coach plans live in the bot process and reset when it restarts.
 - Chart rendering uses QuickChart. The simulation runs locally in the bot, and chart labels and plotted values are sent to QuickChart for rendering.
 
-## Maintenance
+## Contributing
 
-The current focus is accurate simulations, a reliable Telegram experience,
-and small contributions. [See how to contribute](CONTRIBUTING.md).
+Small fixes to simulation accuracy, Telegram usability, setup and docs are welcome.
+
+- Browse the [open issues](https://github.com/WalterMustang/dca-shock-bot/issues). Those labelled [good first issue](https://github.com/WalterMustang/dca-shock-bot/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are a gentle way in.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for the file map, starter changes and the PR checklist.
+- Branch from `main`, run `npm test`, and open a pull request. Keep `BOT_TOKEN` and other credentials out of commits, logs and PRs.
+
+## About this project
+
+I built DCA Shock Bot to combine financial modeling with a Telegram-first experience: a tool for exploring long-term DCA, then stress-testing it with crash and recovery scenarios instead of smooth, idealized growth curves. It is also a small codebase to learn from:
+
+- A Node.js Telegram bot with command parsing, input validation and inline-keyboard controls.
+- A deterministic simulation core covering contributions, compounding, fees, shocks, drawdown and time-to-recovery.
+- Charts rendered in chat from QuickChart URLs.
+- A production-friendly setup: environment-variable config and a Docker image, with no database.
+
+Released under the [MIT License](LICENSE).

@@ -15,7 +15,7 @@ npm test
 
 The tests use a dummy bot token and run without Telegram or QuickChart. For a
 change that affects a real chat, use your own BotFather test bot and the
-[Telegram quickstart](README.md#quickstart). Keep its token in your local environment.
+[self-hosting steps](README.md#self-host-it). Keep its token in your local environment.
 
 ## Find a starting point
 
