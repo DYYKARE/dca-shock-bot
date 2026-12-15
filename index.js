@@ -1006,7 +1006,8 @@ bot.command("help", async (ctx) => {
     "<b>Tools:</b>\n" +
     "/goal 1000000 20 10 - How much to invest for $1M?\n" +
     "/compare voo qqq - Compare two ETFs\n" +
-    "/compare 100 10 8 vs 100 10 12 - Compare 2 custom scenarios\n\n" +
+    "/compare 100 10 8 vs 100 10 12 - Compare 2 custom scenarios\n" +
+    "/coach - Will my savings reach a target? (private chat)\n\n" +
     "<b>ETF Returns:</b>\n" +
     HELP_ETF_RETURNS_TEXT;
   const kb = Markup.inlineKeyboard([
@@ -1058,6 +1059,22 @@ const GOAL_LIMITS = {
   years: { min: 1, max: LIMITS.years.max },
   annualReturnPct: { min: -99, max: LIMITS.annualReturnPct.max }
 };
+
+// DCA Coach: fixed, illustrative assumptions. Not predictions.
+const COACH = {
+  baselineReturnPct: DEFAULTS.annualReturnPct,
+  lowerReturnPct: 4,
+  crashPct: -30,
+  crashYear: 3
+};
+
+// Accepted answers. Deadline is in years; the target is whole units.
+const COACH_LIMITS = {
+  target: GOAL_LIMITS.target,
+  monthly: LIMITS.weeklyAmount,
+  deadline: GOAL_LIMITS.years
+};
+const COACH_STEPS = ["target", "monthly", "deadline"];
 
 function roundTo(value, decimals) {
   const f = Math.pow(10, decimals);
@@ -1146,6 +1163,106 @@ bot.command("goal", async (ctx) => {
   await sendGoal(ctx, userId, target, years, annualReturn);
   const cur = userState.get(userId) || clampParams({});
   userState.set(userId, { ...cur, lastSource: "goal" });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DCA Coach (private chats): target, monthly contribution, deadline
+// ─────────────────────────────────────────────────────────────────────────────
+
+function planCoach(input) {
+  return simulationModule.planCoach(input, { simulateDCA, COACH, LIMITS });
+}
+
+function buildCoachMessage(plan, curr) {
+  return formattingModule.buildCoachMessage(plan, curr, { escHtml, formatMoney, LIMITS });
+}
+
+function buildCoachPrompt(step, draft, curr, error) {
+  return formattingModule.buildCoachPrompt(step, draft, curr, error, { escHtml, formatMoney, COACH_LIMITS });
+}
+
+function parseCoachField(field, text) {
+  return parsingModule.parseCoachField(field, text, { COACH_LIMITS });
+}
+
+function setCoachSession(userId, coach) {
+  const cur = userState.get(userId) || clampParams({});
+  userState.set(userId, { ...cur, coach });
+}
+
+function clearCoachSession(userId) {
+  const cur = userState.get(userId);
+  if (!cur || !cur.coach) return;
+  const next = { ...cur };
+  delete next.coach;
+  userState.set(userId, next);
+}
+
+const COACH_PRIVATE_ONLY = "DCA Coach works in private chat only. Open a chat with me and send /coach.";
+
+function coachPromptKeyboard() {
+  return Markup.inlineKeyboard([[Markup.button.callback("✕ Cancel", "coach:cancel")]]);
+}
+
+async function sendCoachPrompt(ctx, userId, coach, error = null) {
+  const curr = (userState.get(userId) || {}).currency || "usd";
+  const kb = coachPromptKeyboard();
+  await ctx.reply(buildCoachPrompt(coach.step, coach, curr, error), { parse_mode: "HTML", reply_markup: kb.reply_markup });
+}
+
+async function startCoach(ctx, userId) {
+  const coach = { step: COACH_STEPS[0], at: Date.now() };
+  setCoachSession(userId, coach);
+  await sendCoachPrompt(ctx, userId, coach);
+}
+
+async function sendCoachResult(ctx, userId, input) {
+  const curr = (userState.get(userId) || {}).currency || "usd";
+  const msg = buildCoachMessage(planCoach(input), curr);
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback("🔄 New plan", "coach:new"), Markup.button.callback("✕ Close", "close")]
+  ]);
+  await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb.reply_markup });
+}
+
+// /coach starts the questions; /coach <target> <monthly> <years> answers them all at once.
+bot.command("coach", async (ctx) => {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  if (isRateLimited(userId)) return;
+
+  if (ctx.chat?.type !== "private") {
+    const kb = Markup.inlineKeyboard([[Markup.button.callback("🏠 Menu", "home")]]);
+    await ctx.reply(COACH_PRIVATE_ONLY, { reply_markup: kb.reply_markup });
+    return;
+  }
+
+  try {
+    const args = (ctx.message?.text || "").trim().split(/\s+/).slice(1);
+    if (args.length === 0) {
+      await startCoach(ctx, userId);
+      return;
+    }
+
+    const fields = args.length === 3
+      ? COACH_STEPS.map((step, i) => [step, parseCoachField(step, args[i])])
+      : null;
+    if (fields && fields.every(([, r]) => r.ok)) {
+      const [target, monthly, months] = fields.map(([, r]) => r.value);
+      clearCoachSession(userId);
+      await sendCoachResult(ctx, userId, { target, monthly, months });
+      return;
+    }
+
+    const kb = Markup.inlineKeyboard([[Markup.button.callback("🧭 Ask me step by step", "coach:new"), Markup.button.callback("✕ Close", "close")]]);
+    await ctx.reply(
+      "Usage: /coach 50000 300 10\n(target, monthly contribution, years)\nOr send /coach and I'll ask.",
+      { reply_markup: kb.reply_markup }
+    );
+  } catch (e) {
+    logError("COACH ERROR:", e);
+    await ctx.reply("Error running coach. Try /help");
+  }
 });
 
 function sendCompare(ctx, userId, etf1, etf2) {
@@ -1448,6 +1565,30 @@ bot.action("close", async (ctx) => {
   try { await ctx.deleteMessage(); } catch {}
 
   await replyWithWelcomeMenu(ctx);
+});
+
+bot.action("coach:new", async (ctx) => {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  if (isRateLimited(userId, RATE_LIMIT.button)) return;
+  try { await ctx.answerCbQuery(); } catch {}
+  if (ctx.chat?.type !== "private") return;
+  await startCoach(ctx, userId);
+});
+
+bot.action("coach:cancel", async (ctx) => {
+  try { await ctx.answerCbQuery(); } catch {}
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  clearCoachSession(userId);
+
+  const kb = Markup.inlineKeyboard([[Markup.button.callback("🏠 Menu", "home")]]);
+  const options = { reply_markup: kb.reply_markup };
+  try {
+    await ctx.editMessageText("DCA Coach cancelled.", options);
+  } catch {
+    await ctx.reply("DCA Coach cancelled.", options);
+  }
 });
 
 bot.action("home", async (ctx) => {
@@ -1823,6 +1964,46 @@ bot.action(/^mix:run:(.+)$/, async (ctx) => {
   await renderCard(ctx, userId, cur, { source: "mix" });
 });
 
+// DCA Coach answers. Anything else falls through to the catch-all below.
+bot.on("text", async (ctx, next) => {
+  const userId = ctx.from?.id;
+  const text = ctx.message?.text || "";
+  const coach = userId ? (userState.get(userId) || {}).coach : null;
+  if (!coach || ctx.chat?.type !== "private" || text.startsWith("/")) return next();
+  if (isRateLimited(userId)) return;
+
+  try {
+    if (!COACH_STEPS.includes(coach.step) || Date.now() - coach.at > RATE_LIMIT.maxAge) {
+      clearCoachSession(userId);
+      const kb = Markup.inlineKeyboard([[Markup.button.callback("🧭 Start again", "coach:new"), Markup.button.callback("🏠 Menu", "home")]]);
+      await ctx.reply("That coach session expired. Start again with /coach.", { reply_markup: kb.reply_markup });
+      return;
+    }
+
+    const parsed = parseCoachField(coach.step, text);
+    if (!parsed.ok) {
+      await sendCoachPrompt(ctx, userId, coach, parsed.reason);
+      return;
+    }
+
+    const draft = { ...coach, [coach.step]: parsed.value, at: Date.now() };
+    const nextStep = COACH_STEPS[COACH_STEPS.indexOf(coach.step) + 1];
+    if (nextStep) {
+      draft.step = nextStep;
+      setCoachSession(userId, draft);
+      await sendCoachPrompt(ctx, userId, draft);
+      return;
+    }
+
+    clearCoachSession(userId);
+    await sendCoachResult(ctx, userId, { target: draft.target, monthly: draft.monthly, months: draft.deadline });
+  } catch (e) {
+    logError("COACH ERROR:", e);
+    clearCoachSession(userId);
+    await ctx.reply("Error running coach. Try /coach again.");
+  }
+});
+
 // Catch-all so you always get some response
 bot.on("text", async (ctx) => {
   const t = ctx.message?.text || "";
@@ -1920,6 +2101,14 @@ module.exports = {
   sendCompare,
   simCallbackData,
   SIM_CALLBACK_PATTERN,
+
+  // DCA Coach
+  COACH,
+  COACH_LIMITS,
+  planCoach,
+  parseCoachField,
+  buildCoachMessage,
+  buildCoachPrompt,
 
   // Financial calculations
   weeklyRateFromAnnual,

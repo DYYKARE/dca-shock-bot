@@ -186,8 +186,133 @@ function buildScenarioSummary(sim, curr, freqLabel, deps) {
   return `TL;DR: ${formatMoney(sim.params.weeklyAmount, curr)}/${freqLabel} for ${sim.params.years}y → ${formatMoney(sim.finalValue, curr)}.`;
 }
 
+/** "7 years 4 months", "1 year", "5 months". */
+function formatCoachDuration(totalMonths) {
+  const m = Math.max(0, Math.round(Number(totalMonths) || 0));
+  const years = Math.floor(m / 12);
+  const months = m % 12;
+  const parts = [];
+  if (years > 0) parts.push(`${years} ${years === 1 ? "year" : "years"}`);
+  if (months > 0) parts.push(`${months} ${months === 1 ? "month" : "months"}`);
+  return parts.length > 0 ? parts.join(" ") : "0 months";
+}
+
+const COACH_STEP_TEXT = {
+  target: "What savings <b>target</b> do you want to reach? Send a number, for example <code>50000</code>.",
+  monthly: "How much can you put in <b>each month</b>? For example <code>300</code>. Send <code>0</code> if you can't contribute yet.",
+  deadline: "In how many <b>years</b> do you need it? For example <code>10</code> or <code>7.5</code>."
+};
+
+/**
+ * Prompt for one DCA Coach step, echoing earlier answers.
+ * @param {"target"|"monthly"|"deadline"} step
+ * @param {{target?:number, monthly?:number}} draft Answers so far
+ * @param {string} curr Currency display key
+ * @param {"format"|"range"|null} error Why the last answer was refused
+ * @param {{escHtml:Function, formatMoney:Function, COACH_LIMITS:object}} deps
+ */
+function buildCoachPrompt(step, draft, curr, error, deps) {
+  const { escHtml, formatMoney, COACH_LIMITS } = deps;
+  const order = ["target", "monthly", "deadline"];
+  const lim = COACH_LIMITS[step];
+  const range = step === "deadline"
+    ? `${lim.min} to ${lim.max} years`
+    : `${formatMoney(lim.min, curr)} to ${formatMoney(lim.max, curr)}`;
+
+  let msg = `🧭 <b>DCA Coach</b> · step ${order.indexOf(step) + 1} of 3\n\n`;
+  if (draft && draft.target !== undefined) msg += `Target: <b>${escHtml(formatMoney(draft.target, curr))}</b>\n`;
+  if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${escHtml(formatMoney(draft.monthly, curr))}</b>\n`;
+  if (draft && (draft.target !== undefined || draft.monthly !== undefined)) msg += "\n";
+  if (error === "range") msg += `⚠️ That is outside the supported range (${escHtml(range)}).\n\n`;
+  else if (error === "format") msg += "⚠️ Please send a plain number, like 50000.\n\n";
+  msg += COACH_STEP_TEXT[step];
+  msg += `\n<i>Supported: ${escHtml(range)}. Amounts use your display currency; nothing is converted.</i>`;
+  return msg;
+}
+
+/**
+ * DCA Coach result message: three illustrative scenarios and, if the baseline
+ * falls short, two ways to close the gap.
+ * @param {object} plan Result of planCoach
+ * @param {string} curr Currency display key
+ * @param {{escHtml:Function, formatMoney:Function, LIMITS:object}} deps
+ */
+function buildCoachMessage(plan, curr, deps) {
+  const { escHtml, formatMoney, LIMITS } = deps;
+  const { target, monthly, months } = plan.input;
+  const a = plan.assumptions;
+  const money = (x) => escHtml(formatMoney(x, curr));
+  const total = (months) => escHtml(formatCoachDuration(months));
+  const pct = (n) => `${n}%`;
+
+  const line = (label, assumption, o) => {
+    const icon = o.reached ? "✅" : "⚠️";
+    const share = Math.floor((o.finalValue / target) * 100);
+    const shareText = share < 1 && o.finalValue > 0 ? "under 1%" : `${share}%`;
+    const gap = o.reached
+      ? `${money(Math.max(0, o.finalValue - target))} above goal`
+      : `${money(o.shortfall)} short (${shareText} of goal)`;
+    return `${icon} <b>${label}</b> (${escHtml(assumption)})\n   ${money(o.finalValue)} · ${gap}\n`;
+  };
+
+  let msg =
+    `🧭 <b>DCA Coach</b>\n\n` +
+    `Goal: <b>${money(target)}</b> in <b>${total(months)}</b>\n` +
+    `Saving: <b>${money(monthly)}</b>/month (${money(plan.baseline.contributed)} contributed)\n\n` +
+    `<b>Three illustrative scenarios</b>\n` +
+    line("Baseline", `${pct(a.baselineReturnPct)}/yr`, plan.baseline) +
+    line("Lower return", `${pct(a.lowerReturnPct)}/yr`, plan.lowerReturn);
+
+  const crashLabel = `${pct(a.baselineReturnPct)}/yr, ${pct(a.crashPct)} crash at year ${a.crashYear}`;
+  if (plan.crash.status === "ok") {
+    msg += line("Baseline + crash", crashLabel, plan.crash);
+  } else {
+    msg +=
+      `ℹ️ <b>Baseline + crash</b> (${escHtml(crashLabel)})\n` +
+      `   Not run: the assumed crash at year ${a.crashYear} falls after your deadline (${total(months)}), ` +
+      `so it was not moved earlier.\n`;
+  }
+
+  msg += `\n<i>Rates and crash timing are illustrative assumptions, not predictions.</i>\n`;
+
+  if (plan.options) {
+    const { morePerMonth, longer } = plan.options;
+    msg += `\n<b>Ways to close the gap</b> (baseline ${escHtml(pct(a.baselineReturnPct))}/yr)\n`;
+
+    if (morePerMonth.status === "ok") {
+      msg +=
+        `1️⃣ Contribute more: <b>${money(morePerMonth.monthly)}/month</b> ` +
+        `(+${money(morePerMonth.extra)}) reaches ${money(morePerMonth.finalValue)} by the same deadline.\n`;
+    } else {
+      msg +=
+        `1️⃣ Contribute more: not reachable. It would need more than the supported maximum of ` +
+        `${money(LIMITS.weeklyAmount.max)}/month.\n`;
+    }
+
+    if (longer.status === "ok") {
+      msg +=
+        `2️⃣ Take longer: keep ${money(monthly)}/month for <b>${total(longer.months)}</b> ` +
+        `(+${total(longer.extraMonths)}) to reach ${money(longer.finalValue)}.\n`;
+    } else if (longer.reason === "zero") {
+      msg += `2️⃣ Take longer: not reachable. A ${money(0)} contribution never grows.\n`;
+    } else {
+      msg += `2️⃣ Take longer: not reachable within the supported ${LIMITS.years.max}-year limit.\n`;
+    }
+
+    if (morePerMonth.status !== "ok" && longer.status !== "ok") {
+      msg += `\n❌ This goal cannot be reached within the supported limits. Try a smaller target.\n`;
+    }
+  }
+
+  msg += `\n<i>Nominal values: no inflation, fees or taxes. Currency is a display setting, not a conversion.</i>`;
+  return msg;
+}
+
 module.exports = {
   formatMoney,
+  formatCoachDuration,
+  buildCoachPrompt,
+  buildCoachMessage,
   formatMixMessage,
   buildMixControlsKeyboard,
   keyboardFor,

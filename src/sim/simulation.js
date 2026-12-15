@@ -153,9 +153,106 @@ function simulateDCA(params, deps) {
   };
 }
 
+/**
+ * DCA Coach plan: run the existing monthly simulator for a savings target.
+ *
+ * Scenarios (all illustrative, never predictions): baseline, lower return, and
+ * baseline with a one-time crash. A crash that falls after the deadline is
+ * reported as "outside", never moved onto the timeline. When the baseline
+ * falls short, two options are computed with the baseline assumptions: a larger
+ * monthly contribution for the same deadline, or a longer timeline at the same
+ * contribution. Both options say so when they exceed the supported limits.
+ *
+ * @param {{target:number, monthly:number, months:number}} input Validated input (months = deadline)
+ * @param {{simulateDCA:Function, COACH:object, LIMITS:object}} deps
+ */
+function planCoach(input, deps) {
+  const { simulateDCA: simulate, COACH, LIMITS } = deps;
+  const { target, monthly, months } = input;
+  const maxMonths = LIMITS.years.max * 12;
+  const maxMonthly = LIMITS.weeklyAmount.max;
+
+  const run = (amount, totalMonths, returnPct, shock) => simulate({
+    weeklyAmount: amount,
+    years: totalMonths / 12,
+    annualReturnPct: returnPct,
+    annualFeePct: 0,
+    frequency: "monthly",
+    shockPct: shock ? shock.pct : null,
+    shockYear: shock ? shock.year : null
+  });
+  // Compare the way values are displayed (whole units) so "reached" never
+  // contradicts a rounded figure on screen.
+  const meets = (value) => Math.round(value) >= target;
+  const outcome = (sim) => ({
+    finalValue: sim.finalValue,
+    contributed: sim.contributed,
+    reached: meets(sim.finalValue),
+    shortfall: Math.max(0, target - sim.finalValue)
+  });
+
+  const baseline = outcome(run(monthly, months, COACH.baselineReturnPct));
+  const lowerReturn = outcome(run(monthly, months, COACH.lowerReturnPct));
+
+  const crashMonth = Math.floor(COACH.crashYear * 12);
+  const crash = crashMonth <= months
+    ? { status: "ok", ...outcome(run(monthly, months, COACH.baselineReturnPct, { pct: COACH.crashPct, year: COACH.crashYear })) }
+    : { status: "outside" };
+
+  let options = null;
+  if (!baseline.reached) {
+    // No starting balance, so the final value scales linearly with the contribution.
+    const unitValue = run(1, months, COACH.baselineReturnPct).finalValue;
+    let amount = Math.ceil(target / unitValue);
+    while (amount <= maxMonthly && !meets(run(amount, months, COACH.baselineReturnPct).finalValue)) amount++;
+    const morePerMonth = amount > maxMonthly
+      ? { status: "unreachable", reason: "limit" }
+      : {
+        status: "ok",
+        monthly: amount,
+        extra: amount - monthly,
+        finalValue: run(amount, months, COACH.baselineReturnPct).finalValue
+      };
+
+    let longer;
+    if (monthly <= 0) {
+      longer = { status: "unreachable", reason: "zero" };
+    } else if (!meets(run(monthly, maxMonths, COACH.baselineReturnPct).finalValue)) {
+      longer = { status: "unreachable", reason: "limit" };
+    } else {
+      // Value only grows with time for a positive contribution and return.
+      let lo = months + 1;
+      let hi = maxMonths;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (meets(run(monthly, mid, COACH.baselineReturnPct).finalValue)) hi = mid;
+        else lo = mid + 1;
+      }
+      const sim = run(monthly, lo, COACH.baselineReturnPct);
+      longer = { status: "ok", months: lo, extraMonths: lo - months, finalValue: sim.finalValue, contributed: sim.contributed };
+    }
+    options = { morePerMonth, longer };
+  }
+
+  return {
+    input: { target, monthly, months },
+    assumptions: {
+      baselineReturnPct: COACH.baselineReturnPct,
+      lowerReturnPct: COACH.lowerReturnPct,
+      crashPct: COACH.crashPct,
+      crashYear: COACH.crashYear
+    },
+    baseline,
+    lowerReturn,
+    crash,
+    options
+  };
+}
+
 module.exports = {
   weeklyRateFromAnnual,
   weeklyFeeFactorFromAnnual,
   clampParams,
-  simulateDCA
+  simulateDCA,
+  planCoach
 };

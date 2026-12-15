@@ -192,8 +192,47 @@ function buildMixSimulationState(allocations, baseState, deps) {
   };
 }
 
+/**
+ * Strict amount parser for DCA Coach answers: plain digits, optional decimals,
+ * optional "1,234" grouping and an optional leading $, € or CHF. Anything else
+ * (words, exponents, hex, negatives, "Infinity") is rejected.
+ * @returns {number|null}
+ */
+function parseCoachAmount(text) {
+  const cleaned = String(text == null ? "" : text).trim().replace(/^(?:\$|€|chf)\s*/i, "");
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(cleaned)) return null;
+  const n = Number(cleaned.replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Validate one DCA Coach answer. Out-of-range input is rejected, not clamped,
+ * so a savings target is never silently changed.
+ * @param {"target"|"monthly"|"deadline"} field
+ * @param {string} text
+ * @param {{COACH_LIMITS: object}} deps Deadline limits are in years
+ * @returns {{ok:true, value:number}|{ok:false, reason:"format"|"range"}}
+ *   value: target (whole units), monthly (cents), deadline (whole months)
+ */
+function parseCoachField(field, text, deps) {
+  const { COACH_LIMITS } = deps;
+  if (!hasOwnKey(COACH_LIMITS, field)) return { ok: false, reason: "format" };
+  const raw = field === "deadline"
+    ? String(text == null ? "" : text).trim().replace(/\s*(?:years?|yrs?|y)$/i, "")
+    : text;
+  const n = parseCoachAmount(raw);
+  if (n === null) return { ok: false, reason: "format" };
+  const { min, max } = COACH_LIMITS[field];
+  if (n < min || n > max) return { ok: false, reason: "range" };
+  if (field === "target") return { ok: true, value: Math.round(n) };
+  if (field === "monthly") return { ok: true, value: Math.round(n * 100) / 100 };
+  return { ok: true, value: Math.round(n * 12) };
+}
+
 module.exports = {
   hasOwnKey,
+  parseCoachAmount,
+  parseCoachField,
   normalizeMixAllocations,
   parseDcaCommand,
   buildDcaCommand,

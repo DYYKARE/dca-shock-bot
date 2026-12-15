@@ -18,6 +18,12 @@ const {
   keyboardFor,
   buildMixControlsKeyboard,
   HELP_QUICK_ETF_TEXT,
+  COACH,
+  COACH_LIMITS,
+  planCoach,
+  parseCoachField,
+  buildCoachMessage,
+  buildCoachPrompt,
   HELP_ETF_RETURNS_TEXT,
   RATE_LIMIT,
   FLOOD_LIMIT,
@@ -1178,6 +1184,166 @@ test("chart urls stay on quickchart.io", () => {
     assert.strictEqual(parsed.hostname, "quickchart.io");
     assert.strictEqual(parsed.pathname, "/chart");
     assert(!url.includes("evil.example/chart?"));
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DCA Coach
+// ─────────────────────────────────────────────────────────────────────────────
+
+const coachSim = (monthly, months, returnPct, shock) => simulateDCA({
+  weeklyAmount: monthly,
+  years: months / 12,
+  annualReturnPct: returnPct,
+  frequency: "monthly",
+  shockPct: shock ? shock.pct : null,
+  shockYear: shock ? shock.year : null
+});
+const coachText = (html) => html.replace(/<[^>]+>/g, "");
+
+test("coach: attainable goal reaches the target in the baseline and offers no options", () => {
+  const plan = planCoach({ target: 30000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.baseline.reached, true);
+  assert.strictEqual(plan.baseline.shortfall, 0);
+  assert.strictEqual(plan.lowerReturn.reached, true);
+  assert.strictEqual(plan.crash.status, "ok");
+  assert.strictEqual(plan.options, null);
+  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("Baseline"));
+  assert(!msg.includes("Ways to close the gap"));
+});
+
+test("coach: three scenarios use the labelled assumptions and the existing simulator", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.assumptions.baselineReturnPct, COACH.baselineReturnPct);
+  assert.strictEqual(plan.baseline.finalValue, coachSim(300, 120, COACH.baselineReturnPct).finalValue);
+  assert.strictEqual(plan.lowerReturn.finalValue, coachSim(300, 120, COACH.lowerReturnPct).finalValue);
+  assert.strictEqual(
+    plan.crash.finalValue,
+    coachSim(300, 120, COACH.baselineReturnPct, { pct: COACH.crashPct, year: COACH.crashYear }).finalValue
+  );
+  assert(plan.lowerReturn.finalValue < plan.baseline.finalValue);
+  assert(plan.crash.finalValue < plan.baseline.finalValue);
+
+  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("illustrative assumptions, not predictions"));
+  assert(msg.includes("Lower return"));
+  assert(msg.includes("-30% crash at year 3"));
+});
+
+test("coach: shortfall offers the smallest extra contribution and the shortest extension", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert(plan.baseline.shortfall > 0);
+
+  const { morePerMonth, longer } = plan.options;
+  assert.strictEqual(morePerMonth.status, "ok");
+  assert(morePerMonth.monthly > 300);
+  assert.strictEqual(morePerMonth.extra, morePerMonth.monthly - 300);
+  assert(coachSim(morePerMonth.monthly, 120, COACH.baselineReturnPct).finalValue >= 60000);
+  assert(coachSim(morePerMonth.monthly - 1, 120, COACH.baselineReturnPct).finalValue < 60000);
+
+  assert.strictEqual(longer.status, "ok");
+  assert(longer.months > 120);
+  assert.strictEqual(longer.extraMonths, longer.months - 120);
+  assert(coachSim(300, longer.months, COACH.baselineReturnPct).finalValue >= 60000);
+  assert(coachSim(300, longer.months - 1, COACH.baselineReturnPct).finalValue < 60000);
+
+  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("Ways to close the gap"));
+  assert(msg.includes("Contribute more"));
+  assert(msg.includes("Take longer"));
+});
+
+test("coach: zero contribution cannot be extended but can still be solved by contributing", () => {
+  const plan = planCoach({ target: 50000, monthly: 0, months: 120 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.baseline.finalValue, 0);
+  assert.strictEqual(plan.options.longer.status, "unreachable");
+  assert.strictEqual(plan.options.longer.reason, "zero");
+  assert.strictEqual(plan.options.morePerMonth.status, "ok");
+  assert.strictEqual(plan.options.morePerMonth.extra, plan.options.morePerMonth.monthly);
+  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("never grows"));
+  assert(!msg.includes("cannot be reached within the supported limits"));
+});
+
+test("coach: goal beyond the supported limits is reported as unreachable", () => {
+  const plan = planCoach({ target: COACH_LIMITS.target.max, monthly: COACH_LIMITS.monthly.max, months: COACH_LIMITS.deadline.max * 12 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.options.morePerMonth.status, "unreachable");
+  assert.strictEqual(plan.options.longer.status, "unreachable");
+  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("cannot be reached within the supported limits"));
+
+  // A zero contribution with a target no allowed contribution can reach: both options are out.
+  const zero = planCoach({ target: COACH_LIMITS.target.max, monthly: 0, months: 12 });
+  assert.strictEqual(zero.options.morePerMonth.status, "unreachable");
+  assert.strictEqual(zero.options.longer.status, "unreachable");
+});
+
+test("coach: a crash after the deadline is reported as outside the timeline, not shifted", () => {
+  const crashMonth = COACH.crashYear * 12;
+  const before = planCoach({ target: 50000, monthly: 300, months: crashMonth - 1 });
+  assert.strictEqual(before.crash.status, "outside");
+  assert.strictEqual(before.crash.finalValue, undefined);
+  const msg = coachText(buildCoachMessage(before, "usd", { escHtml, formatMoney, LIMITS }));
+  assert(msg.includes("falls after your deadline"));
+  assert(msg.includes("not moved earlier"));
+
+  const atDeadline = planCoach({ target: 50000, monthly: 300, months: crashMonth });
+  assert.strictEqual(atDeadline.crash.status, "ok");
+  assert.strictEqual(
+    atDeadline.crash.finalValue,
+    coachSim(300, crashMonth, COACH.baselineReturnPct, { pct: COACH.crashPct, year: COACH.crashYear }).finalValue
+  );
+});
+
+test("coach: baseline and crash agree with /dca for the same inputs", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  const dca = simulateDCA(parseDcaCommand("/dca 300 10 7 monthly"));
+  const dcaCrash = simulateDCA(parseDcaCommand("/dca 300 10 7 monthly shock -30 at 3"));
+  assert.strictEqual(plan.baseline.finalValue, dca.finalValue);
+  assert.strictEqual(plan.baseline.contributed, dca.contributed);
+  assert.strictEqual(plan.crash.finalValue, dcaCrash.finalValue);
+
+  // A non-whole-year deadline lands on the same month count as /dca.
+  const odd = planCoach({ target: 60000, monthly: 125.5, months: 90 });
+  assert.strictEqual(odd.baseline.finalValue, simulateDCA(parseDcaCommand("/dca 125.5 7.5 7 monthly")).finalValue);
+});
+
+test("coach: amounts use the display currency and never a hardcoded dollar sign", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  const eur = buildCoachMessage(plan, "eur", { escHtml, formatMoney, LIMITS });
+  assert(eur.includes("€"));
+  assert(!eur.includes("$"));
+  const chf = buildCoachPrompt("monthly", { target: 60000 }, "chf", null, { escHtml, formatMoney, COACH_LIMITS });
+  assert(chf.includes("CHF"));
+  assert(!chf.includes("$"));
+});
+
+test("coach: answers are validated and rejected rather than silently clamped", () => {
+  const parse = (field, text) => parseCoachField(field, text, { COACH_LIMITS });
+  assert.deepStrictEqual(parse("target", "50000"), { ok: true, value: 50000 });
+  assert.deepStrictEqual(parse("target", "$50,000"), { ok: true, value: 50000 });
+  assert.deepStrictEqual(parse("target", "chf 1,500.6"), { ok: true, value: 1501 });
+  assert.deepStrictEqual(parse("monthly", "0"), { ok: true, value: 0 });
+  assert.deepStrictEqual(parse("monthly", "99.999"), { ok: true, value: 100 });
+  assert.deepStrictEqual(parse("deadline", "10"), { ok: true, value: 120 });
+  assert.deepStrictEqual(parse("deadline", "7.5 years"), { ok: true, value: 90 });
+
+  for (const bad of ["", "abc", "-5", "1e5", "0x10", "Infinity", "NaN", "1,23", "5 5", "9".repeat(400) + "x"]) {
+    assert.deepStrictEqual(parse("target", bad), { ok: false, reason: "format" }, `format: ${bad}`);
+  }
+  assert.strictEqual(parse("target", "0").reason, "range");
+  assert.strictEqual(parse("target", "1000000000001").reason, "range");
+  assert.strictEqual(parse("target", "9".repeat(400)).ok, false);
+  assert.strictEqual(parse("monthly", "1000001").reason, "range");
+  assert.strictEqual(parse("deadline", "0.5").reason, "range");
+  assert.strictEqual(parse("deadline", "51").reason, "range");
+
+  for (const field of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.deepStrictEqual(parse(field, "5"), { ok: false, reason: "format" }, field);
   }
 });
 
