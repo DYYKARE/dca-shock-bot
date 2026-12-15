@@ -849,23 +849,25 @@ test("simulation keyboard labels contribution buttons with the selected currency
   assert(chfActions.includes("amt:+50"));
 });
 
-test("Portfolio Mix labels the contribution per month in monthly mode, also after an edit", async () => {
+test("Portfolio Mix labels the contribution per month in monthly mode, also after an edit", () => {
   const userId = 987654330;
   const sent = [];
   const record = (text, options) => {
     const labels = options.reply_markup.inline_keyboard.flat().map((button) => button.text);
     sent.push({ text, labels });
   };
-  const ctx = { reply: async (text, options) => record(text, options), editMessageText: async (text, options) => record(text, options) };
+  // renderMixSummary sends before its first await, and this runner doesn't await tests, so
+  // the replies are recorded synchronously.
+  const ctx = { reply: (text, options) => record(text, options), editMessageText: (text, options) => record(text, options) };
   const allocations = normalizeMixAllocations(parseMixShortAllocations("60voo-40bnd"));
 
   for (const [frequency, interval] of [["monthly", "mo"], ["weekly", "wk"]]) {
     sent.length = 0;
     userState.set(userId, clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency }));
-    await renderMixSummary(ctx, userId, allocations);
+    renderMixSummary(ctx, userId, allocations);
     // What the mix:amt and mix:yrs buttons do: change the state, then edit the card.
     userState.set(userId, { ...userState.get(userId), weeklyAmount: 150 });
-    await renderMixSummary(ctx, userId, allocations, { edit: true, keyboardOptions: { amountButtonsWithDollar: false } });
+    renderMixSummary(ctx, userId, allocations, { edit: true, keyboardOptions: { amountButtonsWithDollar: false } });
 
     assert(sent[0].text.includes(`1 years, $100/${interval}):`), sent[0].text);
     assert(sent[0].labels.includes(`$-50/${interval}`) && sent[0].labels.includes(`$+50/${interval}`), sent[0].labels.join(", "));
@@ -874,8 +876,7 @@ test("Portfolio Mix labels the contribution per month in monthly mode, also afte
   }
 
   // Only the labels follow the cadence: a monthly mix still contributes once a month.
-  userState.set(userId, clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency: "monthly" }));
-  const monthly = await renderMixSummary(ctx, userId, allocations);
+  const monthly = buildMixSimulationState(allocations, clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency: "monthly" }));
   assert.strictEqual(monthly.sim.contributed, 1200);
   userState.delete(userId);
 });
