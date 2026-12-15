@@ -1174,15 +1174,19 @@ function planCoach(input) {
 }
 
 function buildCoachMessage(plan, curr) {
-  return formattingModule.buildCoachMessage(plan, curr, { escHtml, formatMoney, LIMITS });
+  return formattingModule.buildCoachMessage(plan, curr, { escHtml, formatMoney, LIMITS, CURRENCIES });
 }
 
 function buildCoachPrompt(step, draft, curr, error) {
-  return formattingModule.buildCoachPrompt(step, draft, curr, error, { escHtml, formatMoney, COACH_LIMITS });
+  return formattingModule.buildCoachPrompt(step, draft, curr, error, { escHtml, formatMoney, COACH_LIMITS, CURRENCIES });
+}
+
+function buildCoachCurrencyNotice(curr) {
+  return formattingModule.buildCoachCurrencyNotice(curr, { CURRENCIES });
 }
 
 function parseCoachField(field, text) {
-  return parsingModule.parseCoachField(field, text, { COACH_LIMITS });
+  return parsingModule.parseCoachField(field, text, { COACH_LIMITS, CURRENCIES });
 }
 
 function setCoachSession(userId, coach) {
@@ -1200,19 +1204,40 @@ function clearCoachSession(userId) {
 
 const COACH_PRIVATE_ONLY = "DCA Coach works in private chat only. Open a chat with me and send /coach.";
 
-function coachPromptKeyboard() {
-  return Markup.inlineKeyboard([[Markup.button.callback("✕ Cancel", "coach:cancel")]]);
+// Each Cancel button carries the id of the session that asked the question, so
+// a button from an earlier prompt cannot cancel a newer plan.
+const COACH_CANCEL_PATTERN = /^coach:cancel:([0-9a-f]{32})$/;
+
+function coachPromptKeyboard(sessionId) {
+  return Markup.inlineKeyboard([[Markup.button.callback("✕ Cancel", `coach:cancel:${sessionId}`)]]);
+}
+
+/** Start (or restart) the guided flow. Replaces any earlier session. */
+function beginCoachSession(userId) {
+  const coach = { id: randomUUID().replace(/-/g, ""), step: COACH_STEPS[0], at: Date.now() };
+  setCoachSession(userId, coach);
+  return coach;
+}
+
+/**
+ * Cancel the user's coach session only if `sessionId` is the current one.
+ * @returns {boolean} False when the button is stale and nothing was changed
+ */
+function cancelCoachSession(userId, sessionId) {
+  const cur = userState.get(userId);
+  if (!cur || !cur.coach || cur.coach.id !== sessionId) return false;
+  clearCoachSession(userId);
+  return true;
 }
 
 async function sendCoachPrompt(ctx, userId, coach, error = null) {
   const curr = (userState.get(userId) || {}).currency || "usd";
-  const kb = coachPromptKeyboard();
+  const kb = coachPromptKeyboard(coach.id);
   await ctx.reply(buildCoachPrompt(coach.step, coach, curr, error), { parse_mode: "HTML", reply_markup: kb.reply_markup });
 }
 
 async function startCoach(ctx, userId) {
-  const coach = { step: COACH_STEPS[0], at: Date.now() };
-  setCoachSession(userId, coach);
+  const coach = beginCoachSession(userId);
   await sendCoachPrompt(ctx, userId, coach);
 }
 
@@ -1255,10 +1280,13 @@ bot.command("coach", async (ctx) => {
     }
 
     const kb = Markup.inlineKeyboard([[Markup.button.callback("🧭 Ask me step by step", "coach:new"), Markup.button.callback("✕ Close", "close")]]);
-    await ctx.reply(
-      "Usage: /coach 50000 300 10\n(target, monthly contribution, years)\nOr send /coach and I'll ask.",
-      { reply_markup: kb.reply_markup }
-    );
+    const usage = "Usage: /coach 50000 300 10\n(target, monthly contribution, years)\nOr send /coach and I'll ask.";
+    if (fields && fields.some(([, r]) => r.reason === "currency")) {
+      const curr = (userState.get(userId) || {}).currency || "usd";
+      await ctx.reply(`${buildCoachCurrencyNotice(curr)}\n\n${escHtml(usage)}`, { parse_mode: "HTML", reply_markup: kb.reply_markup });
+      return;
+    }
+    await ctx.reply(usage, { reply_markup: kb.reply_markup });
   } catch (e) {
     logError("COACH ERROR:", e);
     await ctx.reply("Error running coach. Try /help");
@@ -1576,11 +1604,14 @@ bot.action("coach:new", async (ctx) => {
   await startCoach(ctx, userId);
 });
 
-bot.action("coach:cancel", async (ctx) => {
-  try { await ctx.answerCbQuery(); } catch {}
+bot.action(COACH_CANCEL_PATTERN, async (ctx) => {
   const userId = ctx.from?.id;
   if (!userId) return;
-  clearCoachSession(userId);
+  if (!cancelCoachSession(userId, ctx.match[1])) {
+    try { await ctx.answerCbQuery("That prompt is no longer active. Use the latest message, or send /coach."); } catch {}
+    return;
+  }
+  try { await ctx.answerCbQuery(); } catch {}
 
   const kb = Markup.inlineKeyboard([[Markup.button.callback("🏠 Menu", "home")]]);
   const options = { reply_markup: kb.reply_markup };
@@ -2105,10 +2136,15 @@ module.exports = {
   // DCA Coach
   COACH,
   COACH_LIMITS,
+  COACH_CANCEL_PATTERN,
   planCoach,
   parseCoachField,
   buildCoachMessage,
   buildCoachPrompt,
+  buildCoachCurrencyNotice,
+  coachPromptKeyboard,
+  beginCoachSession,
+  cancelCoachSession,
 
   // Financial calculations
   weeklyRateFromAnnual,

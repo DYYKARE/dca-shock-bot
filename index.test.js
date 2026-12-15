@@ -24,6 +24,11 @@ const {
   parseCoachField,
   buildCoachMessage,
   buildCoachPrompt,
+  buildCoachCurrencyNotice,
+  coachPromptKeyboard,
+  beginCoachSession,
+  cancelCoachSession,
+  COACH_CANCEL_PATTERN,
   HELP_ETF_RETURNS_TEXT,
   RATE_LIMIT,
   FLOOD_LIMIT,
@@ -1200,6 +1205,9 @@ const coachSim = (monthly, months, returnPct, shock) => simulateDCA({
   shockYear: shock ? shock.year : null
 });
 const coachText = (html) => html.replace(/<[^>]+>/g, "");
+const coachMsgDeps = { escHtml, formatMoney, LIMITS, CURRENCIES };
+const coachPromptDeps = { escHtml, formatMoney, COACH_LIMITS, CURRENCIES };
+const coachParse = (field, text) => parseCoachField(field, text, { COACH_LIMITS, CURRENCIES });
 
 test("coach: attainable goal reaches the target in the baseline and offers no options", () => {
   const plan = planCoach({ target: 30000, monthly: 300, months: 120 });
@@ -1208,7 +1216,7 @@ test("coach: attainable goal reaches the target in the baseline and offers no op
   assert.strictEqual(plan.lowerReturn.reached, true);
   assert.strictEqual(plan.crash.status, "ok");
   assert.strictEqual(plan.options, null);
-  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
   assert(msg.includes("Baseline"));
   assert(!msg.includes("Ways to close the gap"));
 });
@@ -1225,7 +1233,7 @@ test("coach: three scenarios use the labelled assumptions and the existing simul
   assert(plan.lowerReturn.finalValue < plan.baseline.finalValue);
   assert(plan.crash.finalValue < plan.baseline.finalValue);
 
-  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
   assert(msg.includes("illustrative assumptions, not predictions"));
   assert(msg.includes("Lower return"));
   assert(msg.includes("-30% crash at year 3"));
@@ -1249,7 +1257,7 @@ test("coach: shortfall offers the smallest extra contribution and the shortest e
   assert(coachSim(300, longer.months, COACH.baselineReturnPct).finalValue >= 60000);
   assert(coachSim(300, longer.months - 1, COACH.baselineReturnPct).finalValue < 60000);
 
-  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
   assert(msg.includes("Ways to close the gap"));
   assert(msg.includes("Contribute more"));
   assert(msg.includes("Take longer"));
@@ -1263,7 +1271,7 @@ test("coach: zero contribution cannot be extended but can still be solved by con
   assert.strictEqual(plan.options.longer.reason, "zero");
   assert.strictEqual(plan.options.morePerMonth.status, "ok");
   assert.strictEqual(plan.options.morePerMonth.extra, plan.options.morePerMonth.monthly);
-  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
   assert(msg.includes("never grows"));
   assert(!msg.includes("cannot be reached within the supported limits"));
 });
@@ -1273,7 +1281,7 @@ test("coach: goal beyond the supported limits is reported as unreachable", () =>
   assert.strictEqual(plan.baseline.reached, false);
   assert.strictEqual(plan.options.morePerMonth.status, "unreachable");
   assert.strictEqual(plan.options.longer.status, "unreachable");
-  const msg = coachText(buildCoachMessage(plan, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
   assert(msg.includes("cannot be reached within the supported limits"));
 
   // A zero contribution with a target no allowed contribution can reach: both options are out.
@@ -1287,7 +1295,7 @@ test("coach: a crash after the deadline is reported as outside the timeline, not
   const before = planCoach({ target: 50000, monthly: 300, months: crashMonth - 1 });
   assert.strictEqual(before.crash.status, "outside");
   assert.strictEqual(before.crash.finalValue, undefined);
-  const msg = coachText(buildCoachMessage(before, "usd", { escHtml, formatMoney, LIMITS }));
+  const msg = coachText(buildCoachMessage(before, "usd", coachMsgDeps));
   assert(msg.includes("falls after your deadline"));
   assert(msg.includes("not moved earlier"));
 
@@ -1314,19 +1322,19 @@ test("coach: baseline and crash agree with /dca for the same inputs", () => {
 
 test("coach: amounts use the display currency and never a hardcoded dollar sign", () => {
   const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
-  const eur = buildCoachMessage(plan, "eur", { escHtml, formatMoney, LIMITS });
+  const eur = buildCoachMessage(plan, "eur", coachMsgDeps);
   assert(eur.includes("€"));
   assert(!eur.includes("$"));
-  const chf = buildCoachPrompt("monthly", { target: 60000 }, "chf", null, { escHtml, formatMoney, COACH_LIMITS });
+  const chf = buildCoachPrompt("monthly", { target: 60000 }, "chf", null, coachPromptDeps);
   assert(chf.includes("CHF"));
   assert(!chf.includes("$"));
 });
 
 test("coach: answers are validated and rejected rather than silently clamped", () => {
-  const parse = (field, text) => parseCoachField(field, text, { COACH_LIMITS });
+  const parse = coachParse;
   assert.deepStrictEqual(parse("target", "50000"), { ok: true, value: 50000 });
-  assert.deepStrictEqual(parse("target", "$50,000"), { ok: true, value: 50000 });
-  assert.deepStrictEqual(parse("target", "chf 1,500.6"), { ok: true, value: 1501 });
+  assert.deepStrictEqual(parse("target", "50,000"), { ok: true, value: 50000 });
+  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1501 });
   assert.deepStrictEqual(parse("monthly", "0"), { ok: true, value: 0 });
   assert.deepStrictEqual(parse("monthly", "99.999"), { ok: true, value: 100 });
   assert.deepStrictEqual(parse("deadline", "10"), { ok: true, value: 120 });
@@ -1344,6 +1352,131 @@ test("coach: answers are validated and rejected rather than silently clamped", (
 
   for (const field of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
     assert.deepStrictEqual(parse(field, "5"), { ok: false, reason: "format" }, field);
+  }
+});
+
+test("coach: /coach 13 1.01 1 is not marked reached when the balance is below the target", () => {
+  const parsed = [coachParse("target", "13"), coachParse("monthly", "1.01"), coachParse("deadline", "1")];
+  assert(parsed.every((r) => r.ok));
+  const input = { target: parsed[0].value, monthly: parsed[1].value, months: parsed[2].value };
+  assert.deepStrictEqual(input, { target: 13, monthly: 1.01, months: 12 });
+
+  const plan = planCoach(input);
+  assert(plan.baseline.finalValue > 12.5 && plan.baseline.finalValue < 12.6, "about $12.57");
+  assert.strictEqual(Math.round(plan.baseline.finalValue), 13, "rounds up to the target when displayed");
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.lowerReturn.reached, false);
+  assert(plan.options, "a shortfall offers options");
+
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("$12.57"), msg);
+  assert(msg.includes("$1.01/month"), msg);
+  assert(msg.includes("$0.43 short"), msg);
+  assert(!msg.includes("above goal"), msg);
+  assert(msg.includes("Ways to close the gap"));
+});
+
+test("coach: contribution and deadline options are the smallest that reach the target unrounded", () => {
+  const cases = [
+    { target: 13, monthly: 1.01, months: 12 },
+    { target: 60000, monthly: 300, months: 120 },
+    { target: 5000, monthly: 49.99, months: 36 }
+  ];
+  for (const input of cases) {
+    const { morePerMonth, longer } = planCoach(input).options;
+    assert.strictEqual(morePerMonth.status, "ok");
+    const reachesMore = coachSim(morePerMonth.monthly, input.months, COACH.baselineReturnPct).finalValue;
+    const justUnder = coachSim(morePerMonth.monthly - 1, input.months, COACH.baselineReturnPct).finalValue;
+    assert(reachesMore >= input.target, `${JSON.stringify(input)} extra contribution reaches the target`);
+    assert(justUnder < input.target, `${JSON.stringify(input)} one unit less does not`);
+    assert.strictEqual(morePerMonth.finalValue, reachesMore);
+
+    assert.strictEqual(longer.status, "ok");
+    const reachesLonger = coachSim(input.monthly, longer.months, COACH.baselineReturnPct).finalValue;
+    const monthBefore = coachSim(input.monthly, longer.months - 1, COACH.baselineReturnPct).finalValue;
+    assert(reachesLonger >= input.target, `${JSON.stringify(input)} longer deadline reaches the target`);
+    assert(monthBefore < input.target, `${JSON.stringify(input)} one month less does not`);
+    assert.strictEqual(longer.finalValue, reachesLonger);
+  }
+});
+
+test("coach: cents appear for fractional contributions and small gaps only", () => {
+  const fractional = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 125.5, months: 120 }), "usd", coachMsgDeps));
+  assert(fractional.includes("$125.50/month"), fractional);
+
+  const nearMiss = planCoach({ target: 51700, monthly: 300, months: 120 });
+  assert(nearMiss.baseline.shortfall > 0 && nearMiss.baseline.shortfall < 100);
+  const nearText = coachText(buildCoachMessage(nearMiss, "usd", coachMsgDeps));
+  assert(/short/.test(nearText) && /\$\d{2},\d{3}\.\d{2}/.test(nearText), nearText);
+
+  const whole = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 300, months: 120 }), "usd", coachMsgDeps));
+  assert(!/\.\d{2}\b/.test(whole.replace(/\d+\.\d+%/g, "")), whole);
+
+  const eur = coachText(buildCoachMessage(planCoach({ target: 13, monthly: 1.01, months: 12 }), "eur", coachMsgDeps));
+  assert(eur.includes("€12.57") && !eur.includes("$"), eur);
+});
+
+test("coach: currency symbols and codes are rejected, never relabelled", () => {
+  for (const field of ["target", "monthly", "deadline"]) {
+    for (const bad of ["CHF50000", "€300", "$50", "£5", "¥5", "50 usd", "300eur", "300 EUR", "chf 1,500", "5 CHF"]) {
+      assert.deepStrictEqual(coachParse(field, bad), { ok: false, reason: "currency" }, `${field}: ${bad}`);
+    }
+  }
+  // Letters that are not a currency stay an ordinary format error; plain numbers still work.
+  assert.deepStrictEqual(coachParse("target", "abc"), { ok: false, reason: "format" });
+  assert.deepStrictEqual(coachParse("target", "usdx"), { ok: false, reason: "format" });
+  assert.deepStrictEqual(coachParse("deadline", "10 years"), { ok: true, value: 120 });
+  assert.deepStrictEqual(coachParse("deadline", "10y"), { ok: true, value: 120 });
+
+  const usd = buildCoachCurrencyNotice("usd", { CURRENCIES });
+  assert(usd.includes("USD") && usd.includes("/currency") && usd.includes("Nothing is converted"), usd);
+  assert(buildCoachCurrencyNotice("chf", { CURRENCIES }).includes("CHF"));
+  assert(buildCoachCurrencyNotice("constructor", { CURRENCIES }).includes("USD"), "unknown keys fall back to USD");
+
+  const prompt = coachText(buildCoachPrompt("monthly", { target: 50000 }, "usd", "currency", coachPromptDeps));
+  assert(prompt.includes("USD") && prompt.includes("/currency") && prompt.includes("step 2 of 3"), prompt);
+});
+
+test("coach: a Cancel button only cancels the session that created it", () => {
+  const userId = 910001;
+  const otherUser = 910002;
+  userState.delete(userId);
+  userState.delete(otherUser);
+  try {
+    const first = beginCoachSession(userId);
+    const second = beginCoachSession(userId);
+    assert.notStrictEqual(first.id, second.id);
+
+    const buttonFor = (session) => coachPromptKeyboard(session.id).reply_markup.inline_keyboard[0][0].callback_data;
+    const oldButton = buttonFor(first);
+    const currentButton = buttonFor(second);
+    for (const data of [oldButton, currentButton]) {
+      assert(Buffer.byteLength(data) <= 64, "Telegram callback_data limit");
+      assert(COACH_CANCEL_PATTERN.test(data));
+    }
+    assert.strictEqual(COACH_CANCEL_PATTERN.exec(oldButton)[1], first.id);
+    assert.strictEqual(COACH_CANCEL_PATTERN.exec(currentButton)[1], second.id);
+    assert(!COACH_CANCEL_PATTERN.test("coach:cancel"));
+    assert(!COACH_CANCEL_PATTERN.test("coach:cancel:constructor"));
+
+    // Old button: refused, current plan untouched.
+    assert.strictEqual(cancelCoachSession(userId, first.id), false);
+    assert.strictEqual(userState.get(userId).coach.id, second.id);
+    assert.strictEqual(userState.get(userId).coach.step, "target");
+
+    // Another user's session cannot be cancelled with this user's button.
+    beginCoachSession(otherUser);
+    assert.strictEqual(cancelCoachSession(otherUser, second.id), false);
+    assert(userState.get(otherUser).coach);
+
+    // Current button: cancels, and then it is stale too.
+    assert.strictEqual(cancelCoachSession(userId, second.id), true);
+    assert.strictEqual(userState.get(userId).coach, undefined);
+    assert.strictEqual(cancelCoachSession(userId, second.id), false);
+    assert.strictEqual(cancelCoachSession(123456789, second.id), false);
+  } finally {
+    userState.delete(userId);
+    userState.delete(otherUser);
   }
 });
 

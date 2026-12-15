@@ -197,6 +197,37 @@ function formatCoachDuration(totalMonths) {
   return parts.length > 0 ? parts.join(" ") : "0 months";
 }
 
+/** Like formatMoney, but always with cents: "$12.57". */
+function formatMoneyCents(x, currencyCode, deps) {
+  const { CURRENCIES } = deps;
+  const n = Number(x);
+  if (!Number.isFinite(n)) return "0.00";
+  const formatted = n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const known = typeof currencyCode === "string" && Object.prototype.hasOwnProperty.call(CURRENCIES, currencyCode);
+  const currency = known ? CURRENCIES[currencyCode] : CURRENCIES.usd;
+  return `${currency.symbol}${formatted}`;
+}
+
+function coachCurrencyCode(curr, CURRENCIES) {
+  const known = typeof curr === "string" && Object.prototype.hasOwnProperty.call(CURRENCIES, curr);
+  return (known ? CURRENCIES[curr] : CURRENCIES.usd).code;
+}
+
+/**
+ * Shown when a coach answer carries a currency symbol or code. No conversion:
+ * the amount is never relabelled, the user is told which currency is selected.
+ * @param {string} curr Currency display key
+ * @param {{CURRENCIES:object}} deps
+ */
+function buildCoachCurrencyNotice(curr, deps) {
+  const code = coachCurrencyCode(curr, deps.CURRENCIES);
+  return (
+    `⚠️ Currency symbols and codes aren't supported in DCA Coach v1. ` +
+    `Amounts are in <b>${code}</b>, your selected currency. ` +
+    `Send plain numbers, or use /currency to change it first. Nothing is converted.`
+  );
+}
+
 const COACH_STEP_TEXT = {
   target: "What savings <b>target</b> do you want to reach? Send a number, for example <code>50000</code>.",
   monthly: "How much can you put in <b>each month</b>? For example <code>300</code>. Send <code>0</code> if you can't contribute yet.",
@@ -212,7 +243,7 @@ const COACH_STEP_TEXT = {
  * @param {{escHtml:Function, formatMoney:Function, COACH_LIMITS:object}} deps
  */
 function buildCoachPrompt(step, draft, curr, error, deps) {
-  const { escHtml, formatMoney, COACH_LIMITS } = deps;
+  const { escHtml, formatMoney, COACH_LIMITS, CURRENCIES } = deps;
   const order = ["target", "monthly", "deadline"];
   const lim = COACH_LIMITS[step];
   const range = step === "deadline"
@@ -224,9 +255,10 @@ function buildCoachPrompt(step, draft, curr, error, deps) {
   if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${escHtml(formatMoney(draft.monthly, curr))}</b>\n`;
   if (draft && (draft.target !== undefined || draft.monthly !== undefined)) msg += "\n";
   if (error === "range") msg += `⚠️ That is outside the supported range (${escHtml(range)}).\n\n`;
+  else if (error === "currency") msg += `${buildCoachCurrencyNotice(curr, { CURRENCIES })}\n\n`;
   else if (error === "format") msg += "⚠️ Please send a plain number, like 50000.\n\n";
   msg += COACH_STEP_TEXT[step];
-  msg += `\n<i>Supported: ${escHtml(range)}. Amounts use your display currency; nothing is converted.</i>`;
+  msg += `\n<i>Supported: ${escHtml(range)}. Amounts are in ${coachCurrencyCode(curr, CURRENCIES)} (your /currency setting); nothing is converted.</i>`;
   return msg;
 }
 
@@ -238,10 +270,21 @@ function buildCoachPrompt(step, draft, curr, error, deps) {
  * @param {{escHtml:Function, formatMoney:Function, LIMITS:object}} deps
  */
 function buildCoachMessage(plan, curr, deps) {
-  const { escHtml, formatMoney, LIMITS } = deps;
+  const { escHtml, formatMoney, LIMITS, CURRENCIES } = deps;
   const { target, monthly, months } = plan.input;
   const a = plan.assumptions;
-  const money = (x) => escHtml(formatMoney(x, curr));
+
+  // Whole units hide small differences ("$12.57" vs a "$13" goal). Show cents
+  // for a fractional contribution or when a scenario lands within COACH_CENTS_GAP
+  // of the target.
+  const COACH_CENTS_GAP = 100;
+  const scenarios = [plan.baseline, plan.lowerReturn, ...(plan.crash.status === "ok" ? [plan.crash] : [])];
+  const centsMode = !Number.isInteger(monthly) ||
+    scenarios.some((o) => {
+      const gap = Math.abs(o.finalValue - target);
+      return gap > 0 && gap < COACH_CENTS_GAP;
+    });
+  const money = (x) => escHtml(centsMode ? formatMoneyCents(x, curr, { CURRENCIES }) : formatMoney(x, curr));
   const total = (months) => escHtml(formatCoachDuration(months));
   const pct = (n) => `${n}%`;
 
@@ -249,9 +292,10 @@ function buildCoachMessage(plan, curr, deps) {
     const icon = o.reached ? "✅" : "⚠️";
     const share = Math.floor((o.finalValue / target) * 100);
     const shareText = share < 1 && o.finalValue > 0 ? "under 1%" : `${share}%`;
+    const missBy = o.shortfall < 0.005 ? "less than one cent" : money(o.shortfall);
     const gap = o.reached
       ? `${money(Math.max(0, o.finalValue - target))} above goal`
-      : `${money(o.shortfall)} short (${shareText} of goal)`;
+      : `${missBy} short (${shareText} of goal)`;
     return `${icon} <b>${label}</b> (${escHtml(assumption)})\n   ${money(o.finalValue)} · ${gap}\n`;
   };
 
@@ -311,6 +355,7 @@ function buildCoachMessage(plan, curr, deps) {
 module.exports = {
   formatMoney,
   formatCoachDuration,
+  buildCoachCurrencyNotice,
   buildCoachPrompt,
   buildCoachMessage,
   formatMixMessage,

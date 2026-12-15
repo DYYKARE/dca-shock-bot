@@ -181,9 +181,9 @@ function planCoach(input, deps) {
     shockPct: shock ? shock.pct : null,
     shockYear: shock ? shock.year : null
   });
-  // Compare the way values are displayed (whole units) so "reached" never
-  // contradicts a rounded figure on screen.
-  const meets = (value) => Math.round(value) >= target;
+  // Compare the unrounded balance: a projection below the target is a miss,
+  // even when it rounds up to the target when displayed.
+  const meets = (value) => value >= target;
   const outcome = (sim) => ({
     finalValue: sim.finalValue,
     contributed: sim.contributed,
