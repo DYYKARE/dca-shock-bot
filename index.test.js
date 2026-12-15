@@ -18,6 +18,19 @@ const {
   keyboardFor,
   buildMixControlsKeyboard,
   HELP_QUICK_ETF_TEXT,
+  COACH,
+  COACH_LIMITS,
+  planCoach,
+  parseCoachField,
+  buildCoachMessage,
+  buildCoachPrompt,
+  buildCoachCurrencyNotice,
+  coachPromptKeyboard,
+  beginCoachSession,
+  advanceCoachSession,
+  coachPreferredCurrency,
+  cancelCoachSession,
+  COACH_CANCEL_PATTERN,
   HELP_ETF_RETURNS_TEXT,
   RATE_LIMIT,
   FLOOD_LIMIT,
@@ -33,11 +46,16 @@ const {
   sendCompare,
   sendScenarioCompare,
   simCallbackData,
+  SIM_CALLBACK_PATTERN,
   normalizeMixAllocations,
   resolveBotToken,
   redactSecrets,
   rememberCardOwner,
   callbackDecision,
+  rememberShareSnapshot,
+  getShareSnapshot,
+  shareSnapshots,
+  SHARE_SNAPSHOT_TTL_MS,
   trackOwnedReplies,
   quickChartUrl,
   quickCompareChartUrl
@@ -501,6 +519,20 @@ test("parseCompareCommand parses scenario compare", () => {
   assert.strictEqual(result.right.annualReturnPct, 12);
 });
 
+test("parseCompareCommand treats vs in any case as a scenario compare", () => {
+  const expected = parseCompareCommand("/compare 100 10 8 vs 100 10 12");
+  for (const separator of ["VS", "Vs", "vS"]) {
+    const result = parseCompareCommand(`/compare 100 10 8 ${separator} 100 10 12`);
+    assert.deepStrictEqual(result, expected, separator);
+  }
+  assert.strictEqual(expected.kind, "scenario");
+});
+
+test("parseCompareCommand still parses ETF compare without vs", () => {
+  assert.deepStrictEqual(parseCompareCommand("/compare VOO qqq"), { kind: "etf", etf1: "voo", etf2: "qqq" });
+  assert.strictEqual(parseCompareCommand("/compare 100 10 VS").kind, "invalid");
+});
+
 test("sendCompare reports the selected amount and cadence, preserving zero contributions", () => {
   const userId = 987654321;
   const messages = [];
@@ -955,8 +987,22 @@ test("the goal card omits a simulation that would clamp the weekly contribution"
   assert(!buttonActions(inlineRows(card)).some((action) => action.startsWith("sim:")));
 });
 
+test("fractional scenario callbacks preserve the compared weekly contribution", () => {
+  const data = simCallbackData(100.49, 1, 0);
+  const match = SIM_CALLBACK_PATTERN.exec(data);
+  assert(match, `pattern mismatch: ${data}`);
+
+  const result = simulateDCA({
+    weeklyAmount: Number(match[1]),
+    years: Number(match[2]),
+    annualReturnPct: Number(match[3]),
+    frequency: "weekly"
+  });
+  assertClose(result.finalValue, 5225.48, 0.000001);
+});
+
 test("simCallbackData matches the sim action pattern and fits in 64 bytes", () => {
-  const simPattern = /^sim:(\d+):(\d+(?:\.\d+)?):(-?\d+(?:\.\d+)?)$/;
+  const simPattern = SIM_CALLBACK_PATTERN;
   const cases = [
     [429.3, 20, 7.5],
     [Infinity, 0, 10],
@@ -969,7 +1015,8 @@ test("simCallbackData matches the sim action pattern and fits in 64 bytes", () =
     assert(simPattern.test(data), `pattern mismatch: ${data}`);
     assert(Buffer.byteLength(data) <= 64, `too long: ${data}`);
   }
-  assert.strictEqual(simCallbackData(429.3, 20, 7.5), "sim:429:20:7.5");
+  assert.strictEqual(simCallbackData(429.3, 20, 7.5), "sim:429.3:20:7.5");
+  assert.strictEqual(simCallbackData(100, 1, 0), "sim:100:1:0");
 });
 
 test("isFlooding allows normal use and blocks bursts above FLOOD_LIMIT", () => {
@@ -1064,6 +1111,57 @@ test("redactSecrets removes a bot token from log text", () => {
   assert.strictEqual(ordinary, "Error: 400 Bad Request: message is not modified");
 });
 
+test("share buttons keep each card bound to its original simulation snapshot", () => {
+  shareSnapshots.clear();
+  const userId = 4242;
+  const firstParams = clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency: "weekly" });
+  const secondParams = clampParams({ weeklyAmount: 200, years: 1, annualReturnPct: 0, frequency: "weekly" });
+
+  const firstId = rememberShareSnapshot(userId, firstParams, 1000);
+  const firstKeyboard = keyboardFor(firstParams, { shareAction: `share:${firstId}` });
+  const secondId = rememberShareSnapshot(userId, secondParams, 2000);
+  const secondKeyboard = keyboardFor(secondParams, { shareAction: `share:${secondId}` });
+
+  const findShareData = (markup) => inlineRows(markup).flat().find((button) => button.text === "Share").callback_data;
+  const firstShareData = findShareData(firstKeyboard);
+  const secondShareData = findShareData(secondKeyboard);
+  const firstCallback = firstShareData.slice("share:".length);
+  const secondCallback = secondShareData.slice("share:".length);
+  assert(Buffer.byteLength(firstShareData) <= 64);
+  assert(Buffer.byteLength(secondShareData) <= 64);
+  const firstSnapshot = getShareSnapshot(firstCallback, userId, 2001);
+  const secondSnapshot = getShareSnapshot(secondCallback, userId, 2001);
+
+  assert.strictEqual(firstSnapshot.status, "ok");
+  assert.strictEqual(secondSnapshot.status, "ok");
+  assert.strictEqual(simulateDCA(firstSnapshot.params).contributed, 5200);
+  assert.strictEqual(simulateDCA(secondSnapshot.params).contributed, 10400);
+  assert.notStrictEqual(firstCallback, secondCallback);
+  shareSnapshots.clear();
+});
+
+test("share snapshots enforce owner and expiry checks", () => {
+  shareSnapshots.clear();
+  const params = clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0 });
+  const id = rememberShareSnapshot(7, params, 1000);
+
+  assert.strictEqual(getShareSnapshot(id, 8, 2000).status, "forbidden");
+  assert.strictEqual(getShareSnapshot("missing-snapshot", 7, 2000).status, "expired");
+  assert.strictEqual(getShareSnapshot(id, 7, 1000 + SHARE_SNAPSHOT_TTL_MS + 1).status, "expired");
+  assert.strictEqual(shareSnapshots.has(id), false);
+  shareSnapshots.clear();
+});
+
+test("stale share snapshots are removed during session cleanup", () => {
+  shareSnapshots.clear();
+  const params = clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0 });
+  const id = rememberShareSnapshot(7, params, 1000);
+
+  cleanupStaleSessions(1000 + SHARE_SNAPSHOT_TTL_MS + 1);
+  assert.strictEqual(shareSnapshots.has(id), false);
+  shareSnapshots.clear();
+});
+
 test("group card buttons only work for the person who opened the card", () => {
   const chatId = -501;
   const messageId = 42;
@@ -1130,6 +1228,356 @@ test("chart urls stay on quickchart.io", () => {
     assert.strictEqual(parsed.hostname, "quickchart.io");
     assert.strictEqual(parsed.pathname, "/chart");
     assert(!url.includes("evil.example/chart?"));
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DCA Coach
+// ─────────────────────────────────────────────────────────────────────────────
+
+const coachSim = (monthly, months, returnPct, shock) => simulateDCA({
+  weeklyAmount: monthly,
+  years: months / 12,
+  annualReturnPct: returnPct,
+  frequency: "monthly",
+  shockPct: shock ? shock.pct : null,
+  shockYear: shock ? shock.year : null
+});
+const coachText = (html) => html.replace(/<[^>]+>/g, "");
+const coachMsgDeps = { escHtml, formatMoney, LIMITS, CURRENCIES };
+const coachPromptDeps = { escHtml, formatMoney, COACH_LIMITS, CURRENCIES };
+const coachParse = (field, text) => parseCoachField(field, text, { COACH_LIMITS, CURRENCIES });
+
+test("coach: attainable goal reaches the target in the baseline and offers no options", () => {
+  const plan = planCoach({ target: 30000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.baseline.reached, true);
+  assert.strictEqual(plan.baseline.shortfall, 0);
+  assert.strictEqual(plan.lowerReturn.reached, true);
+  assert.strictEqual(plan.crash.status, "ok");
+  assert.strictEqual(plan.options, null);
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("Baseline"));
+  assert(!msg.includes("Ways to close the gap"));
+});
+
+test("coach: three scenarios use the labelled assumptions and the existing simulator", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.assumptions.baselineReturnPct, COACH.baselineReturnPct);
+  assert.strictEqual(plan.baseline.finalValue, coachSim(300, 120, COACH.baselineReturnPct).finalValue);
+  assert.strictEqual(plan.lowerReturn.finalValue, coachSim(300, 120, COACH.lowerReturnPct).finalValue);
+  assert.strictEqual(
+    plan.crash.finalValue,
+    coachSim(300, 120, COACH.baselineReturnPct, { pct: COACH.crashPct, year: COACH.crashYear }).finalValue
+  );
+  assert(plan.lowerReturn.finalValue < plan.baseline.finalValue);
+  assert(plan.crash.finalValue < plan.baseline.finalValue);
+
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("illustrative assumptions, not predictions"));
+  assert(msg.includes("Lower return"));
+  assert(msg.includes("-30% crash at year 3"));
+});
+
+test("coach: shortfall offers the smallest extra contribution and the shortest extension", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert(plan.baseline.shortfall > 0);
+
+  const { morePerMonth, longer } = plan.options;
+  assert.strictEqual(morePerMonth.status, "ok");
+  assert(morePerMonth.monthly > 300);
+  assert.strictEqual(morePerMonth.extra, morePerMonth.monthly - 300);
+  assert(coachSim(morePerMonth.monthly, 120, COACH.baselineReturnPct).finalValue >= 60000);
+  assert(coachSim(morePerMonth.monthly - 1, 120, COACH.baselineReturnPct).finalValue < 60000);
+
+  assert.strictEqual(longer.status, "ok");
+  assert(longer.months > 120);
+  assert.strictEqual(longer.extraMonths, longer.months - 120);
+  assert(coachSim(300, longer.months, COACH.baselineReturnPct).finalValue >= 60000);
+  assert(coachSim(300, longer.months - 1, COACH.baselineReturnPct).finalValue < 60000);
+
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("Ways to close the gap"));
+  assert(msg.includes("Contribute more"));
+  assert(msg.includes("Take longer"));
+});
+
+test("coach: zero contribution cannot be extended but can still be solved by contributing", () => {
+  const plan = planCoach({ target: 50000, monthly: 0, months: 120 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.baseline.finalValue, 0);
+  assert.strictEqual(plan.options.longer.status, "unreachable");
+  assert.strictEqual(plan.options.longer.reason, "zero");
+  assert.strictEqual(plan.options.morePerMonth.status, "ok");
+  assert.strictEqual(plan.options.morePerMonth.extra, plan.options.morePerMonth.monthly);
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("never grows"));
+  assert(!msg.includes("cannot be reached within the supported limits"));
+});
+
+test("coach: goal beyond the supported limits is reported as unreachable", () => {
+  const plan = planCoach({ target: COACH_LIMITS.target.max, monthly: COACH_LIMITS.monthly.max, months: COACH_LIMITS.deadline.max * 12 });
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.options.morePerMonth.status, "unreachable");
+  assert.strictEqual(plan.options.longer.status, "unreachable");
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("cannot be reached within the supported limits"));
+
+  // A zero contribution with a target no allowed contribution can reach: both options are out.
+  const zero = planCoach({ target: COACH_LIMITS.target.max, monthly: 0, months: 12 });
+  assert.strictEqual(zero.options.morePerMonth.status, "unreachable");
+  assert.strictEqual(zero.options.longer.status, "unreachable");
+});
+
+test("coach: a crash after the deadline is reported as outside the timeline, not shifted", () => {
+  const crashMonth = COACH.crashYear * 12;
+  const before = planCoach({ target: 50000, monthly: 300, months: crashMonth - 1 });
+  assert.strictEqual(before.crash.status, "outside");
+  assert.strictEqual(before.crash.finalValue, undefined);
+  const msg = coachText(buildCoachMessage(before, "usd", coachMsgDeps));
+  assert(msg.includes("falls after your deadline"));
+  assert(msg.includes("not moved earlier"));
+
+  const atDeadline = planCoach({ target: 50000, monthly: 300, months: crashMonth });
+  assert.strictEqual(atDeadline.crash.status, "ok");
+  assert.strictEqual(
+    atDeadline.crash.finalValue,
+    coachSim(300, crashMonth, COACH.baselineReturnPct, { pct: COACH.crashPct, year: COACH.crashYear }).finalValue
+  );
+});
+
+test("coach: baseline and crash agree with /dca for the same inputs", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  const dca = simulateDCA(parseDcaCommand("/dca 300 10 7 monthly"));
+  const dcaCrash = simulateDCA(parseDcaCommand("/dca 300 10 7 monthly shock -30 at 3"));
+  assert.strictEqual(plan.baseline.finalValue, dca.finalValue);
+  assert.strictEqual(plan.baseline.contributed, dca.contributed);
+  assert.strictEqual(plan.crash.finalValue, dcaCrash.finalValue);
+
+  // A non-whole-year deadline lands on the same month count as /dca.
+  const odd = planCoach({ target: 60000, monthly: 125.5, months: 90 });
+  assert.strictEqual(odd.baseline.finalValue, simulateDCA(parseDcaCommand("/dca 125.5 7.5 7 monthly")).finalValue);
+});
+
+test("coach: amounts use the display currency and never a hardcoded dollar sign", () => {
+  const plan = planCoach({ target: 60000, monthly: 300, months: 120 });
+  const eur = buildCoachMessage(plan, "eur", coachMsgDeps);
+  assert(eur.includes("€"));
+  assert(!eur.includes("$"));
+  const chf = buildCoachPrompt("monthly", { target: 60000 }, "chf", null, coachPromptDeps);
+  assert(chf.includes("CHF"));
+  assert(!chf.includes("$"));
+});
+
+test("coach: answers are validated and rejected rather than silently clamped", () => {
+  const parse = coachParse;
+  assert.deepStrictEqual(parse("target", "50000"), { ok: true, value: 50000 });
+  assert.deepStrictEqual(parse("target", "50,000"), { ok: true, value: 50000 });
+  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1501 });
+  assert.deepStrictEqual(parse("monthly", "0"), { ok: true, value: 0 });
+  assert.deepStrictEqual(parse("monthly", "99.999"), { ok: true, value: 100 });
+  assert.deepStrictEqual(parse("deadline", "10"), { ok: true, value: 120 });
+  assert.deepStrictEqual(parse("deadline", "7.5 years"), { ok: true, value: 90 });
+
+  for (const bad of ["", "abc", "-5", "1e5", "0x10", "Infinity", "NaN", "1,23", "5 5", "9".repeat(400) + "x"]) {
+    assert.deepStrictEqual(parse("target", bad), { ok: false, reason: "format" }, `format: ${bad}`);
+  }
+  assert.strictEqual(parse("target", "0").reason, "range");
+  assert.strictEqual(parse("target", "1000000000001").reason, "range");
+  assert.strictEqual(parse("target", "9".repeat(400)).ok, false);
+  assert.strictEqual(parse("monthly", "1000001").reason, "range");
+  assert.strictEqual(parse("deadline", "0.5").reason, "range");
+  assert.strictEqual(parse("deadline", "51").reason, "range");
+
+  for (const field of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    assert.deepStrictEqual(parse(field, "5"), { ok: false, reason: "format" }, field);
+  }
+});
+
+test("coach: /coach 13 1.01 1 is not marked reached when the balance is below the target", () => {
+  const parsed = [coachParse("target", "13"), coachParse("monthly", "1.01"), coachParse("deadline", "1")];
+  assert(parsed.every((r) => r.ok));
+  const input = { target: parsed[0].value, monthly: parsed[1].value, months: parsed[2].value };
+  assert.deepStrictEqual(input, { target: 13, monthly: 1.01, months: 12 });
+
+  const plan = planCoach(input);
+  assert(plan.baseline.finalValue > 12.5 && plan.baseline.finalValue < 12.6, "about $12.57");
+  assert.strictEqual(Math.round(plan.baseline.finalValue), 13, "rounds up to the target when displayed");
+  assert.strictEqual(plan.baseline.reached, false);
+  assert.strictEqual(plan.lowerReturn.reached, false);
+  assert(plan.options, "a shortfall offers options");
+
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("$12.57"), msg);
+  assert(msg.includes("$1.01/month"), msg);
+  assert(msg.includes("$0.43 short"), msg);
+  assert(!msg.includes("above goal"), msg);
+  assert(msg.includes("Ways to close the gap"));
+});
+
+test("coach: contribution and deadline options are the smallest that reach the target unrounded", () => {
+  const cases = [
+    { target: 13, monthly: 1.01, months: 12 },
+    { target: 60000, monthly: 300, months: 120 },
+    { target: 5000, monthly: 49.99, months: 36 }
+  ];
+  for (const input of cases) {
+    const { morePerMonth, longer } = planCoach(input).options;
+    assert.strictEqual(morePerMonth.status, "ok");
+    const reachesMore = coachSim(morePerMonth.monthly, input.months, COACH.baselineReturnPct).finalValue;
+    const justUnder = coachSim(morePerMonth.monthly - 1, input.months, COACH.baselineReturnPct).finalValue;
+    assert(reachesMore >= input.target, `${JSON.stringify(input)} extra contribution reaches the target`);
+    assert(justUnder < input.target, `${JSON.stringify(input)} one unit less does not`);
+    assert.strictEqual(morePerMonth.finalValue, reachesMore);
+
+    assert.strictEqual(longer.status, "ok");
+    const reachesLonger = coachSim(input.monthly, longer.months, COACH.baselineReturnPct).finalValue;
+    const monthBefore = coachSim(input.monthly, longer.months - 1, COACH.baselineReturnPct).finalValue;
+    assert(reachesLonger >= input.target, `${JSON.stringify(input)} longer deadline reaches the target`);
+    assert(monthBefore < input.target, `${JSON.stringify(input)} one month less does not`);
+    assert.strictEqual(longer.finalValue, reachesLonger);
+  }
+});
+
+test("coach: cents appear for fractional contributions and small gaps only", () => {
+  const fractional = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 125.5, months: 120 }), "usd", coachMsgDeps));
+  assert(fractional.includes("$125.50/month"), fractional);
+
+  const nearMiss = planCoach({ target: 51700, monthly: 300, months: 120 });
+  assert(nearMiss.baseline.shortfall > 0 && nearMiss.baseline.shortfall < 100);
+  const nearText = coachText(buildCoachMessage(nearMiss, "usd", coachMsgDeps));
+  assert(/short/.test(nearText) && /\$\d{2},\d{3}\.\d{2}/.test(nearText), nearText);
+
+  const whole = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 300, months: 120 }), "usd", coachMsgDeps));
+  assert(!/\.\d{2}\b/.test(whole.replace(/\d+\.\d+%/g, "")), whole);
+
+  const eur = coachText(buildCoachMessage(planCoach({ target: 13, monthly: 1.01, months: 12 }), "eur", coachMsgDeps));
+  assert(eur.includes("€12.57") && !eur.includes("$"), eur);
+});
+
+test("coach: currency symbols and codes are rejected, never relabelled", () => {
+  for (const field of ["target", "monthly", "deadline"]) {
+    for (const bad of ["CHF50000", "€300", "$50", "£5", "¥5", "50 usd", "300eur", "300 EUR", "chf 1,500", "5 CHF"]) {
+      assert.deepStrictEqual(coachParse(field, bad), { ok: false, reason: "currency" }, `${field}: ${bad}`);
+    }
+  }
+  // Letters that are not a currency stay an ordinary format error; plain numbers still work.
+  assert.deepStrictEqual(coachParse("target", "abc"), { ok: false, reason: "format" });
+  assert.deepStrictEqual(coachParse("target", "usdx"), { ok: false, reason: "format" });
+  assert.deepStrictEqual(coachParse("deadline", "10 years"), { ok: true, value: 120 });
+  assert.deepStrictEqual(coachParse("deadline", "10y"), { ok: true, value: 120 });
+
+  const usd = buildCoachCurrencyNotice("usd", { CURRENCIES });
+  assert(usd.includes("USD") && usd.includes("/currency") && usd.includes("Nothing is converted"), usd);
+  assert(buildCoachCurrencyNotice("chf", { CURRENCIES }).includes("CHF"));
+  assert(buildCoachCurrencyNotice("constructor", { CURRENCIES }).includes("USD"), "unknown keys fall back to USD");
+
+  const prompt = coachText(buildCoachPrompt("monthly", { target: 50000 }, "usd", "currency", coachPromptDeps));
+  assert(prompt.includes("USD") && prompt.includes("/currency") && prompt.includes("step 2 of 3"), prompt);
+});
+
+test("coach: a Cancel button only cancels the session that created it", () => {
+  const userId = 910001;
+  const otherUser = 910002;
+  userState.delete(userId);
+  userState.delete(otherUser);
+  try {
+    const first = beginCoachSession(userId);
+    const second = beginCoachSession(userId);
+    assert.notStrictEqual(first.id, second.id);
+
+    const buttonFor = (session) => coachPromptKeyboard(session.id).reply_markup.inline_keyboard[0][0].callback_data;
+    const oldButton = buttonFor(first);
+    const currentButton = buttonFor(second);
+    for (const data of [oldButton, currentButton]) {
+      assert(Buffer.byteLength(data) <= 64, "Telegram callback_data limit");
+      assert(COACH_CANCEL_PATTERN.test(data));
+    }
+    assert.strictEqual(COACH_CANCEL_PATTERN.exec(oldButton)[1], first.id);
+    assert.strictEqual(COACH_CANCEL_PATTERN.exec(currentButton)[1], second.id);
+    assert(!COACH_CANCEL_PATTERN.test("coach:cancel"));
+    assert(!COACH_CANCEL_PATTERN.test("coach:cancel:constructor"));
+
+    // Old button: refused, current plan untouched.
+    assert.strictEqual(cancelCoachSession(userId, first.id), false);
+    assert.strictEqual(userState.get(userId).coach.id, second.id);
+    assert.strictEqual(userState.get(userId).coach.step, "target");
+
+    // Another user's session cannot be cancelled with this user's button.
+    beginCoachSession(otherUser);
+    assert.strictEqual(cancelCoachSession(otherUser, second.id), false);
+    assert(userState.get(otherUser).coach);
+
+    // Current button: cancels, and then it is stale too.
+    assert.strictEqual(cancelCoachSession(userId, second.id), true);
+    assert.strictEqual(userState.get(userId).coach, undefined);
+    assert.strictEqual(cancelCoachSession(userId, second.id), false);
+    assert.strictEqual(cancelCoachSession(123456789, second.id), false);
+  } finally {
+    userState.delete(userId);
+    userState.delete(otherUser);
+  }
+});
+
+test("coach: switching /currency mid-session leaves the current plan in its starting currency", () => {
+  const userId = 910003;
+  userState.delete(userId);
+  // The /currency button handler does exactly this: merge the new currency into state.
+  const selectCurrency = (code) => userState.set(userId, { ...(userState.get(userId) || {}), currency: code });
+  const prompt = (step, coach, error = null) => coachText(buildCoachPrompt(step, coach, coach.currency, error, coachPromptDeps));
+  try {
+    selectCurrency("chf");
+    const session = beginCoachSession(userId);
+    assert.strictEqual(session.currency, "chf");
+    assert(prompt("target", session).includes("CHF"));
+
+    const afterTarget = advanceCoachSession(userId, "50000");
+    assert.strictEqual(afterTarget.kind, "ask");
+    assert.strictEqual(afterTarget.coach.step, "monthly");
+    assert(prompt("monthly", afterTarget.coach).includes("CHF 50,000"));
+
+    // Mid-session: the preference changes, the session keeps going.
+    selectCurrency("eur");
+    assert.strictEqual(coachPreferredCurrency(userId), "eur");
+    assert.strictEqual(userState.get(userId).coach.id, session.id, "session survives /currency");
+
+    // A validation message in the same session still names CHF, not EUR.
+    const retry = advanceCoachSession(userId, "CHF300");
+    assert.strictEqual(retry.kind, "retry");
+    assert.strictEqual(retry.error, "currency");
+    const retryText = prompt("monthly", retry.coach, retry.error);
+    assert(retryText.includes("CHF") && !retryText.includes("EUR") && !retryText.includes("€"), retryText);
+
+    const afterMonthly = advanceCoachSession(userId, "300");
+    assert.strictEqual(afterMonthly.kind, "ask");
+    const deadlinePrompt = prompt("deadline", afterMonthly.coach);
+    assert(deadlinePrompt.includes("CHF 50,000") && deadlinePrompt.includes("CHF 300"), deadlinePrompt);
+    assert(!deadlinePrompt.includes("€"), deadlinePrompt);
+
+    const done = advanceCoachSession(userId, "10");
+    assert.strictEqual(done.kind, "result");
+    assert.strictEqual(done.currency, "chf");
+    assert.deepStrictEqual(done.input, { target: 50000, monthly: 300, months: 120 });
+    const result = coachText(buildCoachMessage(planCoach(done.input), done.currency, coachMsgDeps));
+    assert(result.includes("CHF 50,000"), result);
+    assert(!result.includes("€") && !result.includes("$"), result);
+    assert.strictEqual(userState.get(userId).coach, undefined, "session cleared");
+
+    // The preference is still EUR: the next guided plan and a one-line plan start in EUR.
+    assert.strictEqual(userState.get(userId).currency, "eur");
+    const next = beginCoachSession(userId);
+    assert.strictEqual(next.currency, "eur");
+    assert(prompt("target", next).includes("EUR"));
+    const nextResult = advanceCoachSession(userId, "50000");
+    assert.strictEqual(nextResult.coach.currency, "eur");
+    assert(prompt("monthly", nextResult.coach).includes("€50,000"));
+    const oneLine = coachText(buildCoachMessage(planCoach(done.input), coachPreferredCurrency(userId), coachMsgDeps));
+    assert(oneLine.includes("€50,000") && !oneLine.includes("CHF"), oneLine);
+
+    // No conversion: same numbers either way.
+    assert.strictEqual(oneLine.replace(/€/g, "").replace(/CHF /g, ""), result.replace(/€/g, "").replace(/CHF /g, ""));
+  } finally {
+    userState.delete(userId);
   }
 });
 
