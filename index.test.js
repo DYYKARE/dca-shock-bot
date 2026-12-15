@@ -47,6 +47,8 @@ const {
   sendScenarioCompare,
   simCallbackData,
   adjustMixAmount,
+  renderMixSummary,
+  mixRunParams,
   SIM_CALLBACK_PATTERN,
   normalizeMixAllocations,
   resolveBotToken,
@@ -846,6 +848,30 @@ test("simulation keyboard labels contribution buttons with the selected currency
   assert(usdActions.includes("amt:+50"));
   assert(chfActions.includes("amt:-50"));
   assert(chfActions.includes("amt:+50"));
+});
+
+test("Full simulation on an older mix card charts that card's mix, not the latest one", () => {
+  const userId = 987654331;
+  const ctx = { reply: () => {} };
+  const allocations = (mixShort) => normalizeMixAllocations(parseMixShortAllocations(mixShort));
+
+  userState.set(userId, clampParams({ weeklyAmount: 100, years: 10, annualReturnPct: 7, frequency: "weekly" }));
+  renderMixSummary(ctx, userId, allocations("60voo-40bnd"));
+  const first = { ...userState.get(userId) };
+  renderMixSummary(ctx, userId, allocations("80voo-20bnd"));
+  const second = { ...userState.get(userId) };
+  assert.notStrictEqual(first.annualReturnPct, second.annualReturnPct);
+
+  // The latest state holds the 80/20 blend; each card's button still charts its own mix.
+  const fromFirstCard = mixRunParams("60voo-40bnd", userState.get(userId));
+  const fromSecondCard = mixRunParams("80voo-20bnd", userState.get(userId));
+  for (const key of ["annualReturnPct", "annualFeePct", "shockPct", "_mixName"]) {
+    assert.deepStrictEqual(fromFirstCard[key], first[key], `first card ${key}`);
+    assert.deepStrictEqual(fromSecondCard[key], second[key], `second card ${key}`);
+  }
+  assert.strictEqual(fromFirstCard.weeklyAmount, 100);
+  assert.strictEqual(mixRunParams("not-a-mix", userState.get(userId)), null);
+  userState.delete(userId);
 });
 
 test("mix controls keyboard splits adjustment controls into mobile-friendly rows", () => {
