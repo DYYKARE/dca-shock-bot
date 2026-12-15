@@ -15,6 +15,7 @@ const {
   clamp,
   escHtml,
   buildWelcomeMenu,
+  replyWithWelcomeMenu,
   keyboardFor,
   buildMixControlsKeyboard,
   HELP_QUICK_ETF_TEXT,
@@ -799,6 +800,36 @@ test("welcome menu exposes the same core entry points", () => {
   assert(actions.includes("showetf"));
   assert(actions.includes("showhelp"));
   assert(rows.every((row) => row.length <= 2));
+});
+
+test("welcome menu offers DCA Coach in private chats only", () => {
+  const replies = [];
+  const ctx = (type) => ({
+    from: { first_name: "Ava" },
+    chat: { type },
+    // replyWithWelcomeMenu replies before any await, and this runner doesn't await tests.
+    reply: (msg, options) => replies.push({ msg, actions: options.reply_markup.inline_keyboard.flat().map((b) => b.callback_data) })
+  });
+
+  replyWithWelcomeMenu(ctx("private"));
+  replyWithWelcomeMenu(ctx("group"));
+  replyWithWelcomeMenu(ctx("supergroup"));
+  const [privateChat, group, supergroup] = replies;
+
+  // coach:new is the action that starts the same guided flow as /coach, at the target.
+  assert(privateChat.actions.includes("coach:new"), privateChat.actions.join(", "));
+  assert(privateChat.msg.includes("DCA Coach"));
+  for (const other of [group, supergroup]) {
+    assert(!other.actions.includes("coach:new"), other.actions.join(", "));
+    assert(!other.msg.includes("DCA Coach"));
+  }
+  for (const reply of replies) {
+    for (const action of ["etf:voo", "mix:60voo-40bnd", "goal:1000000", "showetf", "showhelp"]) {
+      assert(reply.actions.includes(action), `missing ${action}`);
+    }
+  }
+  const { kb } = buildWelcomeMenu("Ava", { privateChat: true });
+  assert(inlineRows(kb).every((row) => row.length <= 2));
 });
 
 test("simulation keyboard uses mobile-friendly rows without changing actions", () => {
