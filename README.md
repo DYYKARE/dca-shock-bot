@@ -178,6 +178,7 @@ Then open Telegram and send:
 | `/dca <weekly> <years> <return> [options]` | Run custom simulation |
 | `/monthly` | Toggle weekly/monthly contribution mode |
 | `/goal <target> <years> <return>` | Reverse-calc required weekly/monthly contribution |
+| `/coach [<target> <monthly> <years>]` | Private chat: will a monthly contribution reach a target? Three illustrative scenarios plus options if short |
 | `/mix <pct> <etf> <pct> <etf> ...` | Simulate blended ETF allocation |
 | `/currency` | Choose display currency (USD, EUR, CHF) |
 | `/etf` | Show all ETF presets with historical returns |

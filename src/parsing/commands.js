@@ -192,8 +192,67 @@ function buildMixSimulationState(allocations, baseState, deps) {
   };
 }
 
+/**
+ * Strict amount parser for DCA Coach answers: plain digits, optional decimals
+ * and optional "1,234" grouping. Anything else (currency marks, words,
+ * exponents, hex, negatives, "Infinity") is rejected.
+ * @returns {number|null}
+ */
+function parseCoachAmount(text) {
+  const cleaned = String(text == null ? "" : text).trim();
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(cleaned)) return null;
+  const n = Number(cleaned.replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * True when the text carries a currency symbol or code ("$50", "CHF50000",
+ * "300 eur"). Coach amounts are always in the user's selected display
+ * currency, so these are refused instead of being relabelled.
+ */
+function hasCurrencyMarker(text, currencies) {
+  const s = String(text == null ? "" : text);
+  const symbols = ["$", "€", "£", "¥"];
+  const codes = ["usd", "eur", "chf", "gbp", "jpy"];
+  if (currencies && typeof currencies === "object") {
+    for (const [key, c] of Object.entries(currencies)) {
+      codes.push(key.toLowerCase());
+      if (c && typeof c.symbol === "string" && c.symbol.trim()) symbols.push(c.symbol.trim());
+    }
+  }
+  if (symbols.some((sym) => s.includes(sym))) return true;
+  return codes.some((code) => new RegExp(`(?<![a-z])${code}(?![a-z])`, "i").test(s));
+}
+
+/**
+ * Validate one DCA Coach answer. Out-of-range input is rejected, not clamped,
+ * so a savings target is never silently changed.
+ * @param {"target"|"monthly"|"deadline"} field
+ * @param {string} text
+ * @param {{COACH_LIMITS: object, CURRENCIES?: object}} deps Deadline limits are in years
+ * @returns {{ok:true, value:number}|{ok:false, reason:"format"|"range"|"currency"}}
+ *   value: target (whole units), monthly (cents), deadline (whole months)
+ */
+function parseCoachField(field, text, deps) {
+  const { COACH_LIMITS, CURRENCIES } = deps;
+  if (!hasOwnKey(COACH_LIMITS, field)) return { ok: false, reason: "format" };
+  if (hasCurrencyMarker(text, CURRENCIES)) return { ok: false, reason: "currency" };
+  const raw = field === "deadline"
+    ? String(text == null ? "" : text).trim().replace(/\s*(?:years?|yrs?|y)$/i, "")
+    : text;
+  const n = parseCoachAmount(raw);
+  if (n === null) return { ok: false, reason: "format" };
+  const { min, max } = COACH_LIMITS[field];
+  if (n < min || n > max) return { ok: false, reason: "range" };
+  if (field === "target") return { ok: true, value: Math.round(n) };
+  if (field === "monthly") return { ok: true, value: Math.round(n * 100) / 100 };
+  return { ok: true, value: Math.round(n * 12) };
+}
+
 module.exports = {
   hasOwnKey,
+  parseCoachAmount,
+  parseCoachField,
   normalizeMixAllocations,
   parseDcaCommand,
   buildDcaCommand,
