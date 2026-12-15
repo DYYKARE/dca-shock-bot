@@ -586,6 +586,25 @@ test("sendScenarioCompare reports a tie for two equal scenarios and a winner oth
   userState.delete(userId);
 });
 
+test("sendScenarioCompare shows cents when the results differ by less than one unit", () => {
+  const userId = 987654324;
+  const captions = [];
+  const ctx = { replyWithPhoto: (chart, options) => { captions.push(options.caption); return options; } };
+  userState.set(userId, { currency: "usd" });
+
+  // 100/week for a year at 0% vs 0.01%: about 26 cents apart, which whole units showed as "$0".
+  const close = parseCompareCommand("/compare 100 1 0 vs 100 1 0.01");
+  sendScenarioCompare(ctx, userId, close.left, close.right);
+  assert(captions[0].includes("🏆 <b>Scenario B</b> ahead by $0.26"), captions[0]);
+
+  // A gap of one unit or more keeps whole units.
+  const apart = parseCompareCommand("/compare 100 1 0 vs 100 1 1");
+  sendScenarioCompare(ctx, userId, apart.left, apart.right);
+  assert(captions[1].includes("🏆 <b>Scenario B</b> ahead by $26"), captions[1]);
+
+  userState.delete(userId);
+});
+
 test("parseCompareCommand rejects invalid syntax", () => {
   const result = parseCompareCommand("/compare 100 10 vs");
   assert.strictEqual(result.kind, "invalid");

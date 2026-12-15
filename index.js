@@ -548,6 +548,10 @@ function formatMoney(x, currencyCode = "usd") {
   return formattingModule.formatMoney(x, currencyCode, { CURRENCIES });
 }
 
+function formatMoneyCents(x, currencyCode = "usd") {
+  return formattingModule.formatMoneyCents(x, currencyCode, { CURRENCIES });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Command Parsing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1167,7 +1171,8 @@ bot.command("goal", async (ctx) => {
 
 /**
  * The last line of a comparison: the higher final value wins, and equal final values are a tie.
- * Values that round to the same cent count as equal, so the bot never says "wins by $0".
+ * Values that round to the same cent count as equal, and a gap under 1 is shown with cents,
+ * so the bot never says "wins by $0".
  */
 function compareVerdict(leftName, leftValue, rightName, rightValue, curr, verb) {
   const diff = Math.abs(leftValue - rightValue);
@@ -1175,7 +1180,9 @@ function compareVerdict(leftName, leftValue, rightName, rightValue, curr, verb) 
     return `🤝 <b>Tie</b> ${escHtml(`both end at ${formatMoney(leftValue, curr)}`)}`;
   }
   const winner = leftValue > rightValue ? leftName : rightName;
-  return `🏆 <b>${escHtml(winner)}</b> ${escHtml(`${verb} by ${formatMoney(diff, curr)}`)}`;
+  // In whole units a gap under 1 would read "ahead by $0", so it gets cents.
+  const gap = Math.round(diff * 100) < 100 ? formatMoneyCents(diff, curr) : formatMoney(diff, curr);
+  return `🏆 <b>${escHtml(winner)}</b> ${escHtml(`${verb} by ${gap}`)}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

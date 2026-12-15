@@ -354,6 +354,7 @@ function buildCoachMessage(plan, curr, deps) {
 
 module.exports = {
   formatMoney,
+  formatMoneyCents,
   formatCoachDuration,
   buildCoachCurrencyNotice,
   buildCoachPrompt,
