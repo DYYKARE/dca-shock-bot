@@ -27,6 +27,8 @@ const {
   buildCoachCurrencyNotice,
   coachPromptKeyboard,
   beginCoachSession,
+  advanceCoachSession,
+  coachPreferredCurrency,
   cancelCoachSession,
   COACH_CANCEL_PATTERN,
   HELP_ETF_RETURNS_TEXT,
@@ -1477,6 +1479,68 @@ test("coach: a Cancel button only cancels the session that created it", () => {
   } finally {
     userState.delete(userId);
     userState.delete(otherUser);
+  }
+});
+
+test("coach: switching /currency mid-session leaves the current plan in its starting currency", () => {
+  const userId = 910003;
+  userState.delete(userId);
+  // The /currency button handler does exactly this: merge the new currency into state.
+  const selectCurrency = (code) => userState.set(userId, { ...(userState.get(userId) || {}), currency: code });
+  const prompt = (step, coach, error = null) => coachText(buildCoachPrompt(step, coach, coach.currency, error, coachPromptDeps));
+  try {
+    selectCurrency("chf");
+    const session = beginCoachSession(userId);
+    assert.strictEqual(session.currency, "chf");
+    assert(prompt("target", session).includes("CHF"));
+
+    const afterTarget = advanceCoachSession(userId, "50000");
+    assert.strictEqual(afterTarget.kind, "ask");
+    assert.strictEqual(afterTarget.coach.step, "monthly");
+    assert(prompt("monthly", afterTarget.coach).includes("CHF 50,000"));
+
+    // Mid-session: the preference changes, the session keeps going.
+    selectCurrency("eur");
+    assert.strictEqual(coachPreferredCurrency(userId), "eur");
+    assert.strictEqual(userState.get(userId).coach.id, session.id, "session survives /currency");
+
+    // A validation message in the same session still names CHF, not EUR.
+    const retry = advanceCoachSession(userId, "CHF300");
+    assert.strictEqual(retry.kind, "retry");
+    assert.strictEqual(retry.error, "currency");
+    const retryText = prompt("monthly", retry.coach, retry.error);
+    assert(retryText.includes("CHF") && !retryText.includes("EUR") && !retryText.includes("€"), retryText);
+
+    const afterMonthly = advanceCoachSession(userId, "300");
+    assert.strictEqual(afterMonthly.kind, "ask");
+    const deadlinePrompt = prompt("deadline", afterMonthly.coach);
+    assert(deadlinePrompt.includes("CHF 50,000") && deadlinePrompt.includes("CHF 300"), deadlinePrompt);
+    assert(!deadlinePrompt.includes("€"), deadlinePrompt);
+
+    const done = advanceCoachSession(userId, "10");
+    assert.strictEqual(done.kind, "result");
+    assert.strictEqual(done.currency, "chf");
+    assert.deepStrictEqual(done.input, { target: 50000, monthly: 300, months: 120 });
+    const result = coachText(buildCoachMessage(planCoach(done.input), done.currency, coachMsgDeps));
+    assert(result.includes("CHF 50,000"), result);
+    assert(!result.includes("€") && !result.includes("$"), result);
+    assert.strictEqual(userState.get(userId).coach, undefined, "session cleared");
+
+    // The preference is still EUR: the next guided plan and a one-line plan start in EUR.
+    assert.strictEqual(userState.get(userId).currency, "eur");
+    const next = beginCoachSession(userId);
+    assert.strictEqual(next.currency, "eur");
+    assert(prompt("target", next).includes("EUR"));
+    const nextResult = advanceCoachSession(userId, "50000");
+    assert.strictEqual(nextResult.coach.currency, "eur");
+    assert(prompt("monthly", nextResult.coach).includes("€50,000"));
+    const oneLine = coachText(buildCoachMessage(planCoach(done.input), coachPreferredCurrency(userId), coachMsgDeps));
+    assert(oneLine.includes("€50,000") && !oneLine.includes("CHF"), oneLine);
+
+    // No conversion: same numbers either way.
+    assert.strictEqual(oneLine.replace(/€/g, "").replace(/CHF /g, ""), result.replace(/€/g, "").replace(/CHF /g, ""));
+  } finally {
+    userState.delete(userId);
   }
 });
 

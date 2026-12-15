@@ -1212,11 +1212,60 @@ function coachPromptKeyboard(sessionId) {
   return Markup.inlineKeyboard([[Markup.button.callback("✕ Cancel", `coach:cancel:${sessionId}`)]]);
 }
 
-/** Start (or restart) the guided flow. Replaces any earlier session. */
+/** The user's current /currency preference (display only; unknown values fall back to USD). */
+function coachPreferredCurrency(userId) {
+  const pref = (userState.get(userId) || {}).currency;
+  return getOwn(CURRENCIES, pref) ? pref : "usd";
+}
+
+/**
+ * Start (or restart) the guided flow. Replaces any earlier session. The
+ * currency selected now is kept for the whole session, so a later /currency
+ * change applies to the next plan and never relabels this one.
+ */
 function beginCoachSession(userId) {
-  const coach = { id: randomUUID().replace(/-/g, ""), step: COACH_STEPS[0], at: Date.now() };
+  const coach = {
+    id: randomUUID().replace(/-/g, ""),
+    step: COACH_STEPS[0],
+    currency: coachPreferredCurrency(userId),
+    at: Date.now()
+  };
   setCoachSession(userId, coach);
   return coach;
+}
+
+/**
+ * Apply one text answer to the user's coach session.
+ * @returns {{kind:"none"}|{kind:"expired"}
+ *   |{kind:"retry", coach:object, error:string}
+ *   |{kind:"ask", coach:object}
+ *   |{kind:"result", input:{target:number, monthly:number, months:number}, currency:string}}
+ */
+function advanceCoachSession(userId, text, now = Date.now()) {
+  const coach = (userState.get(userId) || {}).coach;
+  if (!coach) return { kind: "none" };
+  if (!COACH_STEPS.includes(coach.step) || now - coach.at > RATE_LIMIT.maxAge) {
+    clearCoachSession(userId);
+    return { kind: "expired" };
+  }
+
+  const parsed = parseCoachField(coach.step, text);
+  if (!parsed.ok) return { kind: "retry", coach, error: parsed.reason };
+
+  const draft = { ...coach, [coach.step]: parsed.value, at: now };
+  const nextStep = COACH_STEPS[COACH_STEPS.indexOf(coach.step) + 1];
+  if (nextStep) {
+    draft.step = nextStep;
+    setCoachSession(userId, draft);
+    return { kind: "ask", coach: draft };
+  }
+
+  clearCoachSession(userId);
+  return {
+    kind: "result",
+    input: { target: draft.target, monthly: draft.monthly, months: draft.deadline },
+    currency: getOwn(CURRENCIES, draft.currency) ? draft.currency : "usd"
+  };
 }
 
 /**
@@ -1230,19 +1279,18 @@ function cancelCoachSession(userId, sessionId) {
   return true;
 }
 
-async function sendCoachPrompt(ctx, userId, coach, error = null) {
-  const curr = (userState.get(userId) || {}).currency || "usd";
+async function sendCoachPrompt(ctx, coach, error = null) {
+  const curr = getOwn(CURRENCIES, coach.currency) ? coach.currency : "usd";
   const kb = coachPromptKeyboard(coach.id);
   await ctx.reply(buildCoachPrompt(coach.step, coach, curr, error), { parse_mode: "HTML", reply_markup: kb.reply_markup });
 }
 
 async function startCoach(ctx, userId) {
   const coach = beginCoachSession(userId);
-  await sendCoachPrompt(ctx, userId, coach);
+  await sendCoachPrompt(ctx, coach);
 }
 
-async function sendCoachResult(ctx, userId, input) {
-  const curr = (userState.get(userId) || {}).currency || "usd";
+async function sendCoachResult(ctx, input, curr) {
   const msg = buildCoachMessage(planCoach(input), curr);
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback("🔄 New plan", "coach:new"), Markup.button.callback("✕ Close", "close")]
@@ -1275,15 +1323,14 @@ bot.command("coach", async (ctx) => {
     if (fields && fields.every(([, r]) => r.ok)) {
       const [target, monthly, months] = fields.map(([, r]) => r.value);
       clearCoachSession(userId);
-      await sendCoachResult(ctx, userId, { target, monthly, months });
+      await sendCoachResult(ctx, { target, monthly, months }, coachPreferredCurrency(userId));
       return;
     }
 
     const kb = Markup.inlineKeyboard([[Markup.button.callback("🧭 Ask me step by step", "coach:new"), Markup.button.callback("✕ Close", "close")]]);
     const usage = "Usage: /coach 50000 300 10\n(target, monthly contribution, years)\nOr send /coach and I'll ask.";
     if (fields && fields.some(([, r]) => r.reason === "currency")) {
-      const curr = (userState.get(userId) || {}).currency || "usd";
-      await ctx.reply(`${buildCoachCurrencyNotice(curr)}\n\n${escHtml(usage)}`, { parse_mode: "HTML", reply_markup: kb.reply_markup });
+      await ctx.reply(`${buildCoachCurrencyNotice(coachPreferredCurrency(userId))}\n\n${escHtml(usage)}`, { parse_mode: "HTML", reply_markup: kb.reply_markup });
       return;
     }
     await ctx.reply(usage, { reply_markup: kb.reply_markup });
@@ -2004,30 +2051,17 @@ bot.on("text", async (ctx, next) => {
   if (isRateLimited(userId)) return;
 
   try {
-    if (!COACH_STEPS.includes(coach.step) || Date.now() - coach.at > RATE_LIMIT.maxAge) {
-      clearCoachSession(userId);
+    const step = advanceCoachSession(userId, text);
+    if (step.kind === "expired") {
       const kb = Markup.inlineKeyboard([[Markup.button.callback("🧭 Start again", "coach:new"), Markup.button.callback("🏠 Menu", "home")]]);
       await ctx.reply("That coach session expired. Start again with /coach.", { reply_markup: kb.reply_markup });
-      return;
+    } else if (step.kind === "retry") {
+      await sendCoachPrompt(ctx, step.coach, step.error);
+    } else if (step.kind === "ask") {
+      await sendCoachPrompt(ctx, step.coach);
+    } else if (step.kind === "result") {
+      await sendCoachResult(ctx, step.input, step.currency);
     }
-
-    const parsed = parseCoachField(coach.step, text);
-    if (!parsed.ok) {
-      await sendCoachPrompt(ctx, userId, coach, parsed.reason);
-      return;
-    }
-
-    const draft = { ...coach, [coach.step]: parsed.value, at: Date.now() };
-    const nextStep = COACH_STEPS[COACH_STEPS.indexOf(coach.step) + 1];
-    if (nextStep) {
-      draft.step = nextStep;
-      setCoachSession(userId, draft);
-      await sendCoachPrompt(ctx, userId, draft);
-      return;
-    }
-
-    clearCoachSession(userId);
-    await sendCoachResult(ctx, userId, { target: draft.target, monthly: draft.monthly, months: draft.deadline });
   } catch (e) {
     logError("COACH ERROR:", e);
     clearCoachSession(userId);
@@ -2144,6 +2178,8 @@ module.exports = {
   buildCoachCurrencyNotice,
   coachPromptKeyboard,
   beginCoachSession,
+  advanceCoachSession,
+  coachPreferredCurrency,
   cancelCoachSession,
 
   // Financial calculations
