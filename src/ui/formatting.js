@@ -255,8 +255,10 @@ function buildCoachPrompt(step, draft, curr, error, deps) {
     : `${formatMoney(lim.min, curr)} to ${formatMoney(lim.max, curr)}`;
 
   let msg = `🧭 <b>DCA Coach</b> · step ${order.indexOf(step) + 1} of 3\n\n`;
-  if (draft && draft.target !== undefined) msg += `Target: <b>${escHtml(formatMoney(draft.target, curr))}</b>\n`;
-  if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${escHtml(formatMoney(draft.monthly, curr))}</b>\n`;
+  // An answer with cents is echoed with cents, not rounded to "$12".
+  const answer = (x) => escHtml(Number.isInteger(x) ? formatMoney(x, curr) : formatMoneyCents(x, curr, { CURRENCIES }));
+  if (draft && draft.target !== undefined) msg += `Target: <b>${answer(draft.target)}</b>\n`;
+  if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${answer(draft.monthly)}</b>\n`;
   if (draft && (draft.target !== undefined || draft.monthly !== undefined)) msg += "\n";
   if (error === "range") msg += `⚠️ That is outside the supported range (${escHtml(range)}).\n\n`;
   else if (error === "currency") msg += `${buildCoachCurrencyNotice(curr, { CURRENCIES })}\n\n`;
@@ -279,11 +281,13 @@ function buildCoachMessage(plan, curr, deps) {
   const a = plan.assumptions;
 
   // Whole units hide small differences ("$12.57" vs a "$13" goal). Show cents
-  // for a fractional contribution or when a scenario lands within COACH_CENTS_GAP
-  // of the target.
+  // for a fractional target or contribution, or when a scenario lands within
+  // COACH_CENTS_GAP of the target.
   const COACH_CENTS_GAP = 100;
   const scenarios = [plan.baseline, plan.lowerReturn, ...(plan.crash.status === "ok" ? [plan.crash] : [])];
-  const centsMode = !Number.isInteger(monthly) ||
+  // A target with cents ("12.49") keeps them everywhere, so every scenario and
+  // both options are measured against the same displayed goal.
+  const centsMode = !Number.isInteger(target) || !Number.isInteger(monthly) ||
     scenarios.some((o) => {
       const gap = Math.abs(o.finalValue - target);
       return gap > 0 && gap < COACH_CENTS_GAP;
