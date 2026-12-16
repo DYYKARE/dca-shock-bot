@@ -15,6 +15,7 @@ function formatMixMessage(mixState, displayState, deps) {
   const years = (displayState && displayState.years) || 10;
   // 0 is a valid contribution, so only a missing amount falls back to the default.
   const weeklyAmount = Number.isFinite(displayState && displayState.weeklyAmount) ? displayState.weeklyAmount : 100;
+  const interval = displayState && displayState.frequency === "monthly" ? "mo" : "wk";
 
   return (
     `🎨 <b>Portfolio Mix</b>\n\n` +
@@ -22,7 +23,7 @@ function formatMixMessage(mixState, displayState, deps) {
     escHtml(`📊 Blended return: ${mixState.blendedReturn}%\n`) +
     escHtml(`💰 Blended fee: ${mixState.blendedFee}%\n`) +
     escHtml(`📉 Blended crash: ${mixState.blendedShock}%\n\n`) +
-    `<b>${escHtml(`Simulation (${years} years, ${formatMoney(weeklyAmount, curr)}/wk):`)}</b>\n` +
+    `<b>${escHtml(`Simulation (${years} years, ${formatMoney(weeklyAmount, curr)}/${interval}):`)}</b>\n` +
     escHtml(`💵 Contributed: ${formatMoney(mixState.sim.contributed, curr)}\n`) +
     escHtml(`📈 Final: ${formatMoney(mixState.sim.finalValue, curr)}\n`) +
     escHtml(`✅ Gains: ${formatMoney(mixState.sim.gains, curr)} (${mixState.roi}% ROI)\n`) +
@@ -34,8 +35,10 @@ function buildMixControlsKeyboard(mixShort, options, deps) {
   const { Markup } = deps;
   const opts = options || {};
   const amountButtonsWithDollar = opts.amountButtonsWithDollar !== false;
-  const minusLabel = amountButtonsWithDollar ? "$-50/wk" : "-50/wk";
-  const plusLabel = amountButtonsWithDollar ? "$+50/wk" : "+50/wk";
+  // The amount is per contribution, so monthly mode labels it per month.
+  const interval = opts.frequency === "monthly" ? "mo" : "wk";
+  const minusLabel = `${amountButtonsWithDollar ? "$" : ""}-50/${interval}`;
+  const plusLabel = `${amountButtonsWithDollar ? "$" : ""}+50/${interval}`;
 
   return Markup.inlineKeyboard([
     [
@@ -252,8 +255,10 @@ function buildCoachPrompt(step, draft, curr, error, deps) {
     : `${formatMoney(lim.min, curr)} to ${formatMoney(lim.max, curr)}`;
 
   let msg = `🧭 <b>DCA Coach</b> · step ${order.indexOf(step) + 1} of 3\n\n`;
-  if (draft && draft.target !== undefined) msg += `Target: <b>${escHtml(formatMoney(draft.target, curr))}</b>\n`;
-  if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${escHtml(formatMoney(draft.monthly, curr))}</b>\n`;
+  // An answer with cents is echoed with cents, not rounded to "$12".
+  const answer = (x) => escHtml(Number.isInteger(x) ? formatMoney(x, curr) : formatMoneyCents(x, curr, { CURRENCIES }));
+  if (draft && draft.target !== undefined) msg += `Target: <b>${answer(draft.target)}</b>\n`;
+  if (draft && draft.monthly !== undefined) msg += `Monthly: <b>${answer(draft.monthly)}</b>\n`;
   if (draft && (draft.target !== undefined || draft.monthly !== undefined)) msg += "\n";
   if (error === "range") msg += `⚠️ That is outside the supported range (${escHtml(range)}).\n\n`;
   else if (error === "currency") msg += `${buildCoachCurrencyNotice(curr, { CURRENCIES })}\n\n`;
@@ -276,11 +281,13 @@ function buildCoachMessage(plan, curr, deps) {
   const a = plan.assumptions;
 
   // Whole units hide small differences ("$12.57" vs a "$13" goal). Show cents
-  // for a fractional contribution or when a scenario lands within COACH_CENTS_GAP
-  // of the target.
+  // for a fractional target or contribution, or when a scenario lands within
+  // COACH_CENTS_GAP of the target.
   const COACH_CENTS_GAP = 100;
   const scenarios = [plan.baseline, plan.lowerReturn, ...(plan.crash.status === "ok" ? [plan.crash] : [])];
-  const centsMode = !Number.isInteger(monthly) ||
+  // A target with cents ("12.49") keeps them everywhere, so every scenario and
+  // both options are measured against the same displayed goal.
+  const centsMode = !Number.isInteger(target) || !Number.isInteger(monthly) ||
     scenarios.some((o) => {
       const gap = Math.abs(o.finalValue - target);
       return gap > 0 && gap < COACH_CENTS_GAP;

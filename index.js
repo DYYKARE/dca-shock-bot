@@ -668,7 +668,10 @@ async function renderMixSummary(ctx, userId, allocations, options = {}) {
   userState.set(userId, mixStateParams(mixState, cur));
 
   const msg = formatMixMessage(mixState, mixState.sim.params);
-  const kb = buildMixControlsKeyboard(mixState.mixShort, options.keyboardOptions || {});
+  const kb = buildMixControlsKeyboard(mixState.mixShort, {
+    ...(options.keyboardOptions || {}),
+    frequency: mixState.sim.params.frequency
+  });
   const renderOptions = { parse_mode: "HTML", reply_markup: kb.reply_markup };
 
   if (options.edit) {
@@ -934,34 +937,44 @@ async function renderCard(ctx, userId, params, context = {}) {
   }
 }
 
-function buildWelcomeMenu(name = "there") {
+/**
+ * The /start and Menu message. DCA Coach answers in private chats only, so its button and
+ * line appear only there.
+ *
+ * @param {string} name - The user's first name
+ * @param {{privateChat?: boolean}} options
+ */
+function buildWelcomeMenu(name = "there", options = {}) {
   const safeName = escHtml(name || "there");
+  const privateChat = options.privateChat === true;
   const msg =
     `👋 Hey ${safeName}! Welcome to <b>DCA Shock Bot</b>\n\n` +
     `Visualize weekly investing, compare crashes, and plan your next ETF step.\n\n` +
     `<b>Start here:</b>\n` +
     `• ETF simulation: run a quick VOO scenario\n` +
     `• Portfolio mix: compare a simple 60/40 blend\n` +
-    `• Goal calculator: work backwards from a target\n\n` +
-    `Or type: /dca 100 10 7`;
+    `• Goal calculator: work backwards from a target\n` +
+    (privateChat ? `• DCA Coach: check whether your savings reach a goal, step by step\n` : "") +
+    `\nOr type: /dca 100 10 7`;
 
-  const kb = Markup.inlineKeyboard([
+  const rows = [
     [Markup.button.callback("📈 ETF Simulation", "etf:voo")],
     [
       Markup.button.callback("🎨 Portfolio Mix", "mix:60voo-40bnd"),
       Markup.button.callback("🎯 Goal Calculator", "goal:1000000")
-    ],
-    [
-      Markup.button.callback("📚 ETF Education", "showetf"),
-      Markup.button.callback("❓ Help", "showhelp")
     ]
+  ];
+  if (privateChat) rows.push([Markup.button.callback("🧭 DCA Coach", "coach:new")]);
+  rows.push([
+    Markup.button.callback("📚 ETF Education", "showetf"),
+    Markup.button.callback("❓ Help", "showhelp")
   ]);
 
-  return { msg, kb };
+  return { msg, kb: Markup.inlineKeyboard(rows) };
 }
 
 async function replyWithWelcomeMenu(ctx) {
-  const { msg, kb } = buildWelcomeMenu(ctx.from?.first_name || "there");
+  const { msg, kb } = buildWelcomeMenu(ctx.from?.first_name || "there", { privateChat: ctx.chat?.type === "private" });
   await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb.reply_markup });
 }
 
@@ -2251,6 +2264,7 @@ module.exports = {
   renderMixSummary,
   mixRunParams,
   buildWelcomeMenu,
+  replyWithWelcomeMenu,
   keyboardFor,
   buildMixControlsKeyboard,
   formatMoney,

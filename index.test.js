@@ -15,6 +15,7 @@ const {
   clamp,
   escHtml,
   buildWelcomeMenu,
+  replyWithWelcomeMenu,
   keyboardFor,
   buildMixControlsKeyboard,
   HELP_QUICK_ETF_TEXT,
@@ -803,6 +804,36 @@ test("welcome menu exposes the same core entry points", () => {
   assert(rows.every((row) => row.length <= 2));
 });
 
+test("welcome menu offers DCA Coach in private chats only", () => {
+  const replies = [];
+  const ctx = (type) => ({
+    from: { first_name: "Ava" },
+    chat: { type },
+    // replyWithWelcomeMenu replies before any await, and this runner doesn't await tests.
+    reply: (msg, options) => replies.push({ msg, actions: options.reply_markup.inline_keyboard.flat().map((b) => b.callback_data) })
+  });
+
+  replyWithWelcomeMenu(ctx("private"));
+  replyWithWelcomeMenu(ctx("group"));
+  replyWithWelcomeMenu(ctx("supergroup"));
+  const [privateChat, group, supergroup] = replies;
+
+  // coach:new is the action that starts the same guided flow as /coach, at the target.
+  assert(privateChat.actions.includes("coach:new"), privateChat.actions.join(", "));
+  assert(privateChat.msg.includes("DCA Coach"));
+  for (const other of [group, supergroup]) {
+    assert(!other.actions.includes("coach:new"), other.actions.join(", "));
+    assert(!other.msg.includes("DCA Coach"));
+  }
+  for (const reply of replies) {
+    for (const action of ["etf:voo", "mix:60voo-40bnd", "goal:1000000", "showetf", "showhelp"]) {
+      assert(reply.actions.includes(action), `missing ${action}`);
+    }
+  }
+  const { kb } = buildWelcomeMenu("Ava", { privateChat: true });
+  assert(inlineRows(kb).every((row) => row.length <= 2));
+});
+
 test("simulation keyboard uses mobile-friendly rows without changing actions", () => {
   const kb = keyboardFor({
     weeklyAmount: 100,
@@ -871,6 +902,35 @@ test("Full simulation on an older mix card charts that card's mix, not the lates
   }
   assert.strictEqual(fromFirstCard.weeklyAmount, 100);
   assert.strictEqual(mixRunParams("not-a-mix", userState.get(userId)), null);
+test("Portfolio Mix labels the contribution per month in monthly mode, also after an edit", () => {
+  const userId = 987654330;
+  const sent = [];
+  const record = (text, options) => {
+    const labels = options.reply_markup.inline_keyboard.flat().map((button) => button.text);
+    sent.push({ text, labels });
+  };
+  // renderMixSummary sends before its first await, and this runner doesn't await tests, so
+  // the replies are recorded synchronously.
+  const ctx = { reply: (text, options) => record(text, options), editMessageText: (text, options) => record(text, options) };
+  const allocations = normalizeMixAllocations(parseMixShortAllocations("60voo-40bnd"));
+
+  for (const [frequency, interval] of [["monthly", "mo"], ["weekly", "wk"]]) {
+    sent.length = 0;
+    userState.set(userId, clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency }));
+    renderMixSummary(ctx, userId, allocations);
+    // What the mix:amt and mix:yrs buttons do: change the state, then edit the card.
+    userState.set(userId, { ...userState.get(userId), weeklyAmount: 150 });
+    renderMixSummary(ctx, userId, allocations, { edit: true, keyboardOptions: { amountButtonsWithDollar: false } });
+
+    assert(sent[0].text.includes(`1 years, $100/${interval}):`), sent[0].text);
+    assert(sent[0].labels.includes(`$-50/${interval}`) && sent[0].labels.includes(`$+50/${interval}`), sent[0].labels.join(", "));
+    assert(sent[1].text.includes(`1 years, $150/${interval}):`), sent[1].text);
+    assert(sent[1].labels.includes(`-50/${interval}`) && sent[1].labels.includes(`+50/${interval}`), sent[1].labels.join(", "));
+  }
+
+  // Only the labels follow the cadence: a monthly mix still contributes once a month.
+  const monthly = buildMixSimulationState(allocations, clampParams({ weeklyAmount: 100, years: 1, annualReturnPct: 0, frequency: "monthly" }));
+  assert.strictEqual(monthly.sim.contributed, 1200);
   userState.delete(userId);
 });
 
@@ -1440,7 +1500,8 @@ test("coach: answers are validated and rejected rather than silently clamped", (
   const parse = coachParse;
   assert.deepStrictEqual(parse("target", "50000"), { ok: true, value: 50000 });
   assert.deepStrictEqual(parse("target", "50,000"), { ok: true, value: 50000 });
-  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1501 });
+  assert.deepStrictEqual(parse("target", "1,500.6"), { ok: true, value: 1500.6 });
+  assert.deepStrictEqual(parse("target", "12.499"), { ok: true, value: 12.5 });
   assert.deepStrictEqual(parse("monthly", "0"), { ok: true, value: 0 });
   assert.deepStrictEqual(parse("monthly", "99.999"), { ok: true, value: 100 });
   assert.deepStrictEqual(parse("deadline", "10"), { ok: true, value: 120 });
@@ -1520,6 +1581,46 @@ test("coach: cents appear for fractional contributions and small gaps only", () 
 
   const eur = coachText(buildCoachMessage(planCoach({ target: 13, monthly: 1.01, months: 12 }), "eur", coachMsgDeps));
   assert(eur.includes("€12.57") && !eur.includes("$"), eur);
+});
+
+test("coach: a target with cents keeps them, in /coach 12.49 0.97 1 and in the guided flow", () => {
+  // The one-line command: each argument goes through parseCoachField.
+  const parsed = [coachParse("target", "12.49"), coachParse("monthly", "0.97"), coachParse("deadline", "1")];
+  const input = { target: parsed[0].value, monthly: parsed[1].value, months: parsed[2].value };
+  assert.deepStrictEqual(input, { target: 12.49, monthly: 0.97, months: 12 });
+
+  const plan = planCoach(input);
+  assert(plan.baseline.finalValue > 12 && plan.baseline.finalValue < 12.49, "about $12.08, below the target");
+  assert.strictEqual(plan.baseline.reached, false, "rounding the goal to $12 used to mark this reached");
+  const msg = coachText(buildCoachMessage(plan, "usd", coachMsgDeps));
+  assert(msg.includes("Goal: $12.49"), msg);
+  assert(msg.includes("short") && !msg.includes("above goal"), msg);
+  assert(!/\$\d+(?!\.\d{2})\b/.test(msg.replace(/\$[\d,]+\.\d{2}/g, "")), `every amount has cents: ${msg}`);
+  const { morePerMonth, longer } = plan.options;
+  assert(coachSim(morePerMonth.monthly, 12, COACH.baselineReturnPct).finalValue >= 12.49);
+  assert(longer.status !== "ok" || coachSim(0.97, longer.months, COACH.baselineReturnPct).finalValue >= 12.49);
+
+  // The guided flow: the same answers, one at a time.
+  const userId = 910010;
+  userState.delete(userId);
+  try {
+    userState.set(userId, { currency: "usd" });
+    beginCoachSession(userId);
+    const afterTarget = advanceCoachSession(userId, "12.49");
+    assert.strictEqual(afterTarget.coach.target, 12.49);
+    const echoed = coachText(buildCoachPrompt("monthly", afterTarget.coach, "usd", null, coachPromptDeps));
+    assert(echoed.includes("Target: $12.49"), echoed);
+    advanceCoachSession(userId, "0.97");
+    const done = advanceCoachSession(userId, "1");
+    assert.strictEqual(done.kind, "result");
+    assert.deepStrictEqual(done.input, input);
+  } finally {
+    userState.delete(userId);
+  }
+
+  // Whole targets stay whole.
+  const whole = coachText(buildCoachMessage(planCoach({ target: 60000, monthly: 300, months: 120 }), "usd", coachMsgDeps));
+  assert(whole.includes("Goal: $60,000 ") && !whole.includes("$60,000.00"), whole);
 });
 
 test("coach: currency symbols and codes are rejected, never relabelled", () => {
